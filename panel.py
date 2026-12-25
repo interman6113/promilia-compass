@@ -8,70 +8,27 @@ import os
 import time
 
 from PyQt5.QtCore import Qt, pyqtSignal, QObject, QTimer, QPointF, QSize, QRectF
-from PyQt5.QtGui import QPainter, QColor, QIcon, QFont, QKeySequence, QCursor
+from PyQt5.QtGui import QPainter, QColor, QIcon, QKeySequence
 from PyQt5.QtWidgets import (QWidget, QMainWindow, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QSlider, QFrame, QSizePolicy, QStackedWidget, QButtonGroup,
-    QShortcut, QScrollArea, QApplication, QProgressBar, QAbstractButton,
-    QGraphicsOpacityEffect, QMenu)
+    QShortcut, QScrollArea, QProgressBar, QAbstractButton)
 
 from atlas import REGIONS, Reading, VERSION
-from ink import app_mark, icon_egg, tool_icon, line, TEXT, GOLD, DIM, MINT, PATROL_NEW
+from ink import app_mark, tool_icon, line
+from ui_theme import STYLE, BASE, TEXT, MUTED, ACCENT
+from layer_picker import LayerPicker
+from layers import DAILY
 from canvas import MapView
-from progress import Book, MODES
+from progress import Book, MODES, PRIMARY
 from patrol import MIN_RADIUS, MAX_RADIUS
 from desktop import (GameFeed, user, data_folder, cursor_on_map, is_visible_game,
                      game_window, dark_chrome)
-from overlay import Overlay
+from overlay import Overlay, layout as overlay_layout
 from route import Planner
 from update_ui import UpdateUI
 
 LOG=logging.getLogger("eggmap")
-STYLE="""
-QWidget { color: #eaf3ef; background-color: #102021; font-family: 'Microsoft JhengHei UI';
-          font-size: 14px; }
-QLabel { background: transparent; }
-QLabel#status { font-size:17px; font-weight:700; }
-QLabel#hint { color:#9eb8b4; font-size:13px; }
-QLabel#number { font-family: 'Segoe UI'; font-size:20px; font-weight:600; color:#8ae6c3; }
-QLabel#heading { font-size:20px; font-weight:700; }
-QLabel#section { font-size:13px; font-weight:700; color:#84dec2; }
-QLabel#keys { font-family:'Segoe UI';font-size:13px; color:#ffda8b; font-weight:600; }
-QPushButton { background:#213738; color:#e6f1eb; border:1px solid #314949;
-              padding:5px 12px; border-radius:8px; font-size:14px; font-weight:600; }
-QPushButton:hover { background:#2d4745; border-color:#587269; }
-QPushButton:pressed { background:#2a5751; }
-QPushButton:focus { border:1px solid #92ddca; }
-QPushButton:disabled { color:#6d8783; background:#1b3030; border-color:#263c3b; }
-QPushButton#reset { background:#ffda8b; color:#2b2619; border:1px solid #fadb95; font-size:15px; }
-QPushButton#reset:hover { background:#ffe6ae; }
-QPushButton#reset:pressed { background:#eac376; }
-QPushButton#icon { padding:0px; border:none; background:transparent; border-radius:7px; }
-QPushButton#icon:hover { background:#2a4140; }
-QPushButton#icon:focus { border:1px solid #92ddca; }
-QPushButton#tab { background:#1b3030; border:1px solid #243d3d; color:#accaC2;
-                  font-size:15px; font-weight:600; padding:4px 8px; }
-QPushButton#tab:checked { background:#27514a; color:#b6ffe4; border:1px solid #438775; }
-QPushButton#tab:hover { border-color:#62ab94; }
-QPushButton#layer { background:#13292a; border:1px solid #304747; color:#b1c8c4;
-                    padding:2px 5px; border-radius:7px; }
-QPushButton#layer:checked { background:#38334d; border-color:#9f89ce; color:#f3eaff; }
-QPushButton#layer:hover { border-color:#b6a5e9; }
-QFrame#rule { background:#294040; min-height:1px; max-height:1px; border:none; }
-QToolTip { color:#effbf7; background:#122727; border:1px solid #507769; padding:6px; font-size:13px; }
-QProgressBar { background:#294441; border:none; border-radius:3px; max-height:6px; min-height:6px; }
-QProgressBar::chunk { background:#72e6bd; border-radius:3px; }
-QProgressBar#survey::chunk { background:#c39aff; }
-QSlider::groove:horizontal { background:#2b4847; height:5px; border-radius:2px; }
-QSlider::sub-page:horizontal { background:#71d5b6; border-radius:2px; }
-QSlider::handle:horizontal { width:16px; margin:-6px 0px; border-radius:8px; background:#97f3cf; }
-QMenu { padding:5px; border:1px solid #46756d; background:#172c2d; }
-QMenu::item { padding:7px 15px; border-radius:4px; }
-QMenu::item:selected { background:#2d514c; }
-QScrollArea { border:none; }
-QScrollBar:vertical { width:7px; background:#102021; }
-QScrollBar::handle:vertical { min-height:26px; border-radius:3px; background:#3d5e59; }
-QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0px; }
-"""
+PRIMARY_BUTTONS=(("eggs","蛋點"), ("stars","星彩"), ("daily","每日寶箱"))
 
 
 def row(spacing=8):
@@ -132,28 +89,16 @@ class Switch(QAbstractButton):
         p=QPainter(self)
         p.setRenderHint(QPainter.Antialiasing)
         if self.text():
-            p.setPen(QColor(TEXT if self.isChecked() else DIM))
+            p.setPen(QColor(TEXT if self.isChecked() else MUTED))
             p.drawText(QRectF(0,0,self.width()-39,30),Qt.AlignLeft|Qt.AlignVCenter,self.text())
         x=self.width()-35
         on=self.isChecked()
-        p.setPen(line("#c2ffed",1.) if self.hasFocus() else Qt.NoPen)
-        p.setBrush(QColor("#78e4bd" if on else "#415958"))
+        p.setPen(line(TEXT,1.) if self.hasFocus() else Qt.NoPen)
+        p.setBrush(QColor(ACCENT if on else MUTED))
         p.drawRoundedRect(QRectF(x,6,34,18),9,9)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#113b31" if on else "#d9e4e3"))
+        p.setBrush(QColor(BASE))
         p.drawEllipse(QPointF(x+25 if on else x+9,15),6.25,6.25)
-        p.end()
-
-
-class Symbol(QWidget):
-    def __init__(self,kind):
-        super().__init__()
-        self.kind=kind
-        self.setFixedSize(20,26)
-
-    def paintEvent(self,e):
-        p=QPainter(self)
-        icon_egg(p,10,13,.76,"patrol" if self.kind=="patrol" else "normal",self.kind=="tick")
         p.end()
 
 
@@ -168,6 +113,7 @@ class Window(QMainWindow):
         self.live=live
         self.zone=self.book.settings["zone"]
         self.current=None
+        self.mode_since=0.
         self.planner=Planner()
         self.feed=None
         self.msg=""
@@ -197,6 +143,11 @@ class Window(QMainWindow):
         self.mode_rows=[]
         self.build_main()
         self.build_prefs()
+        self.picker=LayerPicker(self.book)
+        self.picker.applied.connect(self.apply_layers)
+        self.picker.dismissed.connect(self.back)
+        self.stack.addWidget(self.picker)
+        self.sync_buttons()
         self.refresh_view()
         self.update_status()
         self.ticker=QTimer(self)
@@ -218,16 +169,31 @@ class Window(QMainWindow):
 
     def mode_bar(self):
         layout=row(5)
-        group=QButtonGroup(self)
         buttons={}
-        for key,caption in MODES.items():
-            b=btn(caption,lambda k=key:self.choose_mode(k),"layer")
+        leave=btn("",lambda:self.choose_mode(self.opt("return_mode")),"resume",
+                  icon="back")
+        leave.setMinimumHeight(31)
+        buttons["leave"]=leave
+        layout.addWidget(leave,6)
+        for key,_ in PRIMARY_BUTTONS:
+            if key=="daily" and DAILY not in self.book.catalog.names:
+                continue
+            tip=("每日刷新寶箱（候選位置）" if key=="daily" else "蛋點、星彩和每日寶箱可自由複選")
+            b=btn("",lambda k=key:self.toggle_primary(k),"layer",tip)
             b.setCheckable(True)
-            b.setChecked(key==self.opt("mode"))
+            b.setIconSize(QSize(17,17))
             b.setMinimumHeight(31)
-            group.addButton(b)
             buttons[key]=b
-            layout.addWidget(b,1)
+            layout.addWidget(b,4 if key=="daily" else 3)
+        status=label("其他探索中","section")
+        status.setAlignment(Qt.AlignCenter)
+        buttons["status"]=status
+        layout.addWidget(status,4)
+        b=btn("其他探索",self.open_layers,"picker")
+        b.setMinimumHeight(31)
+        b.setCheckable(True)
+        buttons["points"]=b
+        layout.addWidget(b,4)
         self.mode_rows.append(buttons)
         return layout
 
@@ -278,27 +244,23 @@ class Window(QMainWindow):
         self.round.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
         tools.addWidget(self.round,1)
         self.zoomlabel=label("100%","hint")
-        tools.addWidget(btn("",lambda:self.canvas.change_zoom(.8),"icon","縮小","minus",DIM))
+        tools.addWidget(btn("",lambda:self.canvas.change_zoom(.8),"icon","縮小","minus",MUTED))
         self.zoomlabel.setAlignment(Qt.AlignCenter)
         self.zoomlabel.setMinimumWidth(45)
         tools.addWidget(self.zoomlabel)
-        tools.addWidget(btn("",lambda:self.canvas.change_zoom(1.25),"icon","放大","plus",DIM))
-        tools.addWidget(btn("",self.canvas.fit,"icon","回到全圖","fit",DIM))
-        tools.addWidget(btn("",self.target,"icon","移到最近定位的角色位置","target",MINT))
+        tools.addWidget(btn("",lambda:self.canvas.change_zoom(1.25),"icon","放大","plus",MUTED))
+        tools.addWidget(btn("",self.canvas.fit,"icon","回到全圖","fit",MUTED))
+        tools.addWidget(btn("",self.target,"icon","移到最近定位的角色位置","target",MUTED))
         v.addLayout(tools)
         v.addWidget(rule())
         counts=row(5)
-        counts.addWidget(Symbol("egg"))
-        self.left=label("未去過 52")
-        self.left.setStyleSheet("color:#ffdc95; font-weight:600;")
+        self.left=label("未訪","counter")
         counts.addWidget(self.left)
-        counts.addSpacing(9)
-        counts.addWidget(Symbol("tick"))
-        self.done=label("已去過 0 / 52")
-        self.done.setStyleSheet("color:#a3f4d5; font-weight:600;")
+        counts.addSpacing(13)
+        self.done=label("已訪","counter")
         counts.addWidget(self.done)
         counts.addStretch()
-        self.hide_seen=Switch("隱藏已訪蛋點",self.opt("hide"),lambda v:self.set_option("hide",v))
+        self.hide_seen=Switch("隱藏已訪",self.opt("hide"),lambda v:self.set_option("hide",v))
         counts.addWidget(self.hide_seen)
         self.egg_row=QWidget()
         self.egg_row.setLayout(counts)
@@ -308,9 +270,7 @@ class Window(QMainWindow):
         v.addWidget(self.progress)
         self.star_row=QWidget()
         stars=row(5)
-        stars.addWidget(Symbol("patrol"))
-        self.swept=label("")
-        self.swept.setStyleSheet("color:#e2c3ff; font-weight:600;")
+        self.swept=label("","counter")
         stars.addWidget(self.swept)
         self.unswept=label("","hint")
         stars.addWidget(self.unswept)
@@ -330,7 +290,7 @@ class Window(QMainWindow):
         self.undo_btn=btn(" 復原",self.undo,"","復原最近的勾選、補點、手動塗色或刷新   Ctrl + F7","undo")
         self.undo_btn.setMinimumHeight(41)
         actions.addWidget(self.undo_btn,1)
-        self.reset_btn=btn(" 刷新本區",self.reset,"reset","只刷新本區開啟的種類，保留自訂蛋點，可復原","reset","#34270f")
+        self.reset_btn=btn(" 刷新本區",self.reset,"reset","只刷新本區開啟的種類，保留自訂蛋點，可復原","reset")
         self.reset_btn.setMinimumHeight(41)
         actions.addWidget(self.reset_btn,2)
         v.addLayout(actions)
@@ -382,7 +342,9 @@ class Window(QMainWindow):
         v.addWidget(rule())
         v.addWidget(label("顯示與記錄","section"))
         v.addLayout(self.mode_bar())
-        v.addWidget(label("雙開時優先導航蛋點，沿途同步塗色。本區蛋點跑完後，自動改導未巡的星彩路段。只看一種時，另一種進度保留不動。","hint",True))
+        v.addWidget(label("蛋點、星彩、每日寶箱可自由勾選。蛋點與每日寶箱順路混排，沿途同步記錄已開啟的星彩，點位全跑完才導星彩。其他探索期間，用「調整分類」修改目標，按左側的「切回」恢復原本的組合。","hint",True))
+        v.addWidget(label("每日寶箱是候選位置。只想重跑寶箱時，先只開每日寶箱，再按刷新。程式不會在跨日時自動清除進度。","hint",True))
+        v.addWidget(label("縮小地圖時，過近的圖示會合併顯示，優先保留下一站。放大可查看細節。切換圖層時，原有的進度會保留。","hint",True))
         v.addWidget(label("黃線或橘線是未巡路段。紫圈是角色的星彩搜尋範圍，預設半徑 100 m。圈內每一段路線都會變紫，面板上可按右鍵修正。刷新只清除本區開啟的種類。","hint",True))
         v.addWidget(rule())
         display=row(8)
@@ -392,17 +354,17 @@ class Window(QMainWindow):
         display.addWidget(self.resolution)
         v.addLayout(display)
         switch("overlay","顯示遊戲內圖層")
-        switch("mini","在小地圖顯示附近蛋點和星彩路線")
+        switch("mini","在小地圖顯示附近點位和星彩路線")
         switch("tally","在 N 旁顯示本區進度")
         switch("guide","左上角顯示下一站方向與距離")
         switch("front","角色前方顯示視角導航")
         switch("route_lines","在大地圖和面板上畫出導航連線")
-        switch("edge","順路時優先走外圍的蛋點")
-        v.addWidget(label("從目前位置排完本區所有未去點。優先走外圍時，額外距離最多為全程的 1%，上限 40 m。","hint",True))
-        switch("toast","經過蛋點、切換目標或巡完時提示")
+        switch("edge","順路時優先走外圍的點位")
+        v.addWidget(label("剩餘 80 站以內會嘗試找最短路線，外圍偏好最多多走 1%，上限 40 m。81～400 站會在背景排列整區路線，地圖先畫 40 站。超過 400 站就按附近 40 站分段跑。","hint",True))
+        switch("toast","經過點位、切換目標或巡完時提示")
         switch("colors","包含原圖上的彩色蛋點")
         v.addSpacing(3)
-        for name,text,lo,hi in [("radius","蛋點打勾半徑",5,40),("patrol_radius","星彩塗色半徑",MIN_RADIUS,MAX_RADIUS),
+        for name,text,lo,hi in [("radius","點位打勾半徑",5,40),("patrol_radius","星彩塗色半徑",MIN_RADIUS,MAX_RADIUS),
                                 ("icons","遊戲圖示大小",65,150),
                                 ("arrows","小地圖箭頭大小",100,210),
                                 ("near_limit","正面隱藏距離",0,150)]:
@@ -418,7 +380,7 @@ class Window(QMainWindow):
             lab=label("")
             lab.setAlignment(Qt.AlignRight|Qt.AlignVCenter)
             lab.setFixedWidth(75)
-            lab.setStyleSheet("color:#8cebc9; font-size:14px; font-weight:600;")
+            lab.setObjectName("counter")
             def send(val,k=name,L=lab):
                 if k=="near_limit":
                     L.setText(f"約 {val} m" if val else "不隱藏")
@@ -430,15 +392,15 @@ class Window(QMainWindow):
             slider.sliderReleased.connect(lambda k=name,s=slider:self.set_option(k,s.value()))
             t.addWidget(lab)
             v.addLayout(t)
-        v.addWidget(label("接近蛋點時，正面指引會提前 20 m 淡出，左上角照常顯示。隱藏距離與打勾半徑可分開調整。","hint",True))
-        v.addWidget(label("依平面距離記錄，高空飛過也算。打勾和塗色只表示本輪曾經過，無法判斷蛋或特殊奇波是否出現。","hint",True))
+        v.addWidget(label("接近點位時，正面指引會提前 20 m 淡出，左上角照常顯示。隱藏距離與打勾半徑可分開調整。","hint",True))
+        v.addWidget(label("依平面距離記錄，高空飛過也算。已訪只表示曾經過，無法確認開箱、解謎、採集或奇波是否出現。","hint",True))
         v.addSpacing(4)
         v.addWidget(rule())
         v.addWidget(label("遊戲在前景時","section"))
         for key,desc in [("Ctrl + F6","顯示或隱藏左上角的下一站指引"),
                          ("Ctrl + F7","復原勾選、補點、手動塗色或刷新"),
                          ("Ctrl + F8","顯示或隱藏圖層，記錄繼續"),
-                         ("Ctrl + F9","切換附近蛋點，僅看星彩時修正附近路段"),
+                         ("Ctrl + F9","切換附近點位，僅看星彩時修正附近路段"),
                          ("Ctrl + F10 × 2","三秒內按兩次，刷新本區開啟的種類"),
                          ("Ctrl + F11","顯示或隱藏角色前方的視角導航")]:
             item=row(6)
@@ -453,7 +415,8 @@ class Window(QMainWindow):
         v.addSpacing(5)
         v.addWidget(rule())
         v.addWidget(label("使用提示","section"))
-        v.addWidget(label("白框是大地圖視野，藍點是角色，金圈是下一站。金線指向下一站，綠線串起後續蛋點。左鍵切換勾選，右鍵新增或移除自訂點。","hint",True))
+        v.addWidget(label("白框是大地圖視野，藍點是角色，金圈是下一站。金線指向下一站，綠線串起後續點位。左鍵切換勾選，右鍵新增或移除自訂蛋點。","hint",True))
+        v.addWidget(label("分類座標參考藍色星原攻略 Wiki 的公開地圖。程式使用本機點位索引，不連動網站的收藏進度。","hint",True))
         v.addWidget(label("導航依小地圖白色扇形估算鏡頭轉向，無法辨識高低差或障礙物。方向不明時隱藏正面指引。定位不穩時暫停記錄，可打開大地圖讓角色箭頭回到畫面內。","hint",True))
         v.addWidget(label("只擷取 AzurPromilia 遊戲視窗。進度存在本機，平時不儲存畫面。","hint",True))
         if self.book.root:
@@ -477,7 +440,74 @@ class Window(QMainWindow):
         self.stack.setCurrentIndex(1)
 
     def back(self):
+        self.sync_buttons()
         self.stack.setCurrentIndex(0)
+
+    def sync_buttons(self):
+        other=self.book.has_layers
+        previous=PRIMARY[self.opt("return_mode")]
+        destination="＋".join(title for key,title in PRIMARY_BUTTONS if key in previous)
+        active=PRIMARY.get(self.opt("mode"),())
+        for buttons in self.mode_rows:
+            for key,title in PRIMARY_BUTTONS:
+                if key not in buttons:
+                    continue
+                b=buttons[key]
+                b.setVisible(not other)
+                b.setEnabled(not other)
+                b.setChecked(key in active)
+                b.setIcon(tool_icon("tick",ACCENT) if key in active else QIcon())
+                b.setText(title)
+                b.setAccessibleName(title)
+            buttons["status"].setVisible(other)
+            picker=buttons["points"]
+            picker.setChecked(other)
+            action="調整分類" if other else "其他探索"
+            picker.setText(action+"  ›")
+            picker.setAccessibleName(action)
+            picker.setToolTip("更改要導航的探索分類，保留已訪進度" if other else
+                              "選擇機關、一般寶箱、採集物或奇波等探索目標")
+            leave=buttons["leave"]
+            leave.setText("切回"+destination)
+            leave.setAccessibleName(leave.text())
+            leave.setToolTip(f"暫停其他探索，繼續跑{destination}。定位穩定後從當下位置開始記錄，不補算之前的路程。")
+            leave.setVisible(other)
+
+    def toggle_primary(self,key):
+        if self.book.has_layers:
+            return
+        mode=self.book.toggled_mode(key)
+        if mode==self.opt("mode"):
+            self.sync_buttons()
+            self.note("請至少保留一項，或切換到其他探索")
+            return
+        self.choose_mode(mode)
+
+    def open_layers(self):
+        self.sync_buttons()
+        self.picker.load(self.zone)
+        self.stack.setCurrentWidget(self.picker)
+
+    def apply_layers(self,codes):
+        before=self.opt("mode"),self.opt("layers")
+        if self.book.select_layers(codes):
+            self.arm_until=0.
+            if before!=(self.opt("mode"),self.opt("layers")):
+                self.change_targets()
+            self.back()
+            self.refresh_view()
+            self.note("只記錄所選分類　·　蛋點、星彩和每日寶箱已暫停" if self.opt("auto") else "已套用探索分類　·　自動記錄已暫停")
+
+    def change_targets(self):
+        # A frame captured before the switch may still be in the vision worker
+        # or the Qt event queue. Start with two fixes from the new selection.
+        self.mode_since=time.monotonic()
+        self.planner.clear()
+        if self.live:
+            if self.current and self.current.pose:
+                self.current=None
+            self.layer.clear_target()
+        self.canvas.set_layers()
 
     def show_zoom(self,value):
         self.zoomlabel.setText(f"{round(100*value)}%")
@@ -494,16 +524,21 @@ class Window(QMainWindow):
 
     def choose_mode(self,mode):
         self.arm_until=0.
-        changed=self.book.show_stars != (mode!="eggs")
+        if mode not in MODES:
+            return
+        before=self.opt("mode")
         self.book.set("mode",mode)
-        for buttons in self.mode_rows:
-            buttons[mode].setChecked(True)
-        if changed:
-            self.canvas.set_layers()
+        self.sync_buttons()
+        if before!=self.opt("mode"):
+            self.change_targets()
         self.refresh_view()
         self.note({"both":"蛋點優先　·　沿途同步記錄星彩",
+                   "all":"蛋點與每日寶箱順路混排　·　沿途同步記錄星彩",
+                   "daily":"只看每日寶箱　·　候選位置不保證生成",
+                   "egg_daily":"蛋點與每日寶箱順路混排",
+                   "star_daily":"每日寶箱優先　·　沿途同步記錄星彩",
                    "eggs":"只看蛋點　·　星彩進度保留",
-                   "stars":"只看星彩　·　蛋點進度保留"}[mode])
+                   "stars":"只看星彩　·　點位進度保留"}[self.opt("mode")])
 
     def toggle_auto(self,v):
         self.set_option("auto",v)
@@ -548,9 +583,9 @@ class Window(QMainWindow):
         mark=self.book.toggle(n,k)
         self.refresh_view()
         if mark is not None:
-            note=f"{k}　"+("已去過" if mark else "已取消勾選")
+            note=f"{self.book.label_for(n,k)}　"+("已訪" if mark else "已取消勾選")
             if mark and self.book.guiding_stars(n) and not self.book.patrol[n].done:
-                note="本區蛋點已跑完　·　開始導星彩"
+                note="本區點位已跑完　·　開始導星彩"
             self.note(note,1.8,game)
 
     def edit_patrol(self,index,value,n=None,game=False):
@@ -576,7 +611,9 @@ class Window(QMainWindow):
         self.note(f"{REGIONS[n].name}　·　{self.reset_name()}已刷新",2.4,game)
 
     def reset_name(self):
-        return {"eggs":"蛋點","stars":"星彩","both":"蛋點和星彩"}[self.opt("mode")]
+        if self.book.has_layers:
+            return "所選圖層"
+        return MODES[self.opt("mode")]
 
     def arm_reset(self,game=False):
         n=self.current.zone if game and self.current else self.zone
@@ -617,7 +654,7 @@ class Window(QMainWindow):
         r=self.current
         if not r or not r.pose or time.monotonic()-r.stamp>.7:
             return
-        if not self.book.show_eggs:
+        if not self.book.show_points:
             if r.mode=="map":
                 pos=cursor_on_map(r)
                 xy=r.pose.world(*pos) if pos else None
@@ -638,6 +675,12 @@ class Window(QMainWindow):
             cursor=cursor_on_map(r)
             if not cursor:
                 return
+            # When dense points are collapsed, Ctrl+F9 should select the
+            # actual symbol under the cursor, never a hidden neighbour.
+            if self.book.uses_index and self.opt("overlay"):
+                plan=overlay_layout(r,self.book)
+                drawn={p.key for p in plan.pins} if plan else set()
+                pts=[p for p in pts if p.key in drawn]
             dist=lambda p:math.dist(r.pose.screen(*p.xy),cursor)
             limit=r.hud*48*self.opt("icons")/100.
         elif r.mode=="mini" and r.player:
@@ -649,21 +692,30 @@ class Window(QMainWindow):
         if best and dist(best)<=limit:
             self.pick(best.key,r.zone,True)
         else:
-            self.note("沒有足夠接近的蛋點",1.6,True)
+            self.note("沒有足夠接近的點位",1.6,True)
 
     def sync_route(self):
         r=self.current
         n=r.zone if r and r.zone else self.zone
         origin=self.book.last_player.get(n)
-        pending=self.book.pending(n) if self.book.show_eggs else []
+        pending=self.book.pending(n) if self.book.show_points else []
         route=self.planner.update(n,origin,pending,self.opt("edge"))
         if route is not self.book.route:
             self.book.route=route
             self.canvas.update()
-        state=self.book.zones[self.zone]
-        stars=self.book.guiding_stars(self.zone)
-        label=f"星彩第 {state['patrol_round']} 輪" if stars else f"蛋點第 {state['round']} 輪"
+        stars=self.book.show_stars and self.book.guiding_stars(self.zone)
         tip=""
+        if self.book.has_layers:
+            titles=self.book.catalog.summary(self.opt("layers"))
+            label="、".join(titles[:2])+("等" if len(titles)>2 else "")
+            tip="、".join(titles)
+        elif stars:
+            label=f"星彩第 {self.book.zones[self.zone]['patrol_round']} 輪"
+        elif self.book.show_daily:
+            label="蛋點、每日寶箱" if self.book.show_eggs else "每日寶箱"
+            tip="每日刷新寶箱（候選位置）"
+        else:
+            label=f"蛋點第 {self.book.zones[self.zone]['round']} 輪"
         if stars:
             trail=self.book.patrol[self.zone]
             label+="　·　已巡完" if trail.done else "　·　沿線巡查"
@@ -674,10 +726,14 @@ class Window(QMainWindow):
             if route.target:
                 label+=f"　·　剩約 {remain}"
                 status={"shortest":"平面最短路線","planning":"正在最佳化路線","estimate":"目前找到的較短路線",
+                        "local":"附近分段導航",
                         "edge":f"優先走外圍，多約 {round(route.extra)} m"}[route.status]
-                tip=f"{status}　·　下一站 {route.target.key}　·　共 {len(route.stops)} 站"
+                if route.status=="local":
+                    label=label.split("　·　")[0]+f"　·　附近 {len(route.stops)} 站"
+                tip=(tip+"\n" if tip else "")+f"{status}　·　下一站 {route.target.label}　·　本段 {len(route.stops)} 站"
             else:
-                label+="　·　蛋點已跑完"
+                label+="　·　"+("已跑完" if self.book.count(self.zone)[1] else "本區無點位")
+        label=self.round.fontMetrics().elidedText(label,Qt.ElideRight,max(132,self.round.width()))
         if self.round.text()!=label:
             self.round.setText(label)
         if self.round.toolTip()!=tip:
@@ -694,20 +750,29 @@ class Window(QMainWindow):
 
     def refresh_view(self):
         n=self.zone
-        self.egg_row.setVisible(self.book.show_eggs)
-        self.progress.setVisible(self.book.show_eggs)
+        if self.stack.currentWidget() is self.picker:
+            self.picker.load(n,preserve=True)
+        self.egg_row.setVisible(self.book.show_points)
+        self.progress.setVisible(self.book.show_points)
         self.star_row.setVisible(self.book.show_stars)
         self.survey.setVisible(self.book.show_stars)
-        self.legend.setText(f'<span style="color:#dec5ff">○ {self.opt("patrol_radius")} m</span>　<span style="color:{PATROL_NEW[n]}">━ 未巡</span>　<span style="color:#d5adff">━ 已巡</span>')
-        self.refresh_patrol()
+        if self.book.show_stars:
+            self.legend.setText(f'巡查半徑 {self.opt("patrol_radius")} m')
+            self.legend.setToolTip(("黃線" if n=="west" else "橘線")+"是未巡的路段，紫線是已巡的路段")
+            self.refresh_patrol()
         checked,total=self.book.count(n)
-        self.left.setText(f"蛋點未訪 {total-checked}")
-        self.done.setText(f"已訪 {checked} / {total}")
+        mixed=self.book.show_eggs and self.book.show_daily
+        if mixed:
+            daily,boxes=self.book.daily_count(n)
+            self.left.setText(f"蛋點已訪 {checked-daily} / {total-boxes}")
+            self.done.setText(f"寶箱已訪 {daily} / {boxes}")
+        else:
+            self.left.setText(f"{self.book.point_label}未訪 {total-checked}")
+            self.done.setText(f"已訪 {checked} / {total}")
         self.progress.setRange(0,max(1,total))
         self.progress.setValue(checked)
         self.sync_route()
-        self.undo_btn.setEnabled(any(self.opt("mode")=="both" or
-            item.get("undo_scope","eggs") in ("both",self.opt("mode")) for item in self.book.history[n]))
+        self.undo_btn.setEnabled(self.book.can_undo(n))
         self.reset_btn.setText(" 刷新本區"+self.reset_name())
         self.reset_btn.setAccessibleName(self.reset_btn.text())
         self.canvas.update()
@@ -726,16 +791,16 @@ class Window(QMainWindow):
             self.resolution.setText(info)
             self.status.setToolTip(info)
         if r is None:
-            title,tone="啟動定位中",GOLD
+            title,tone="啟動定位中",MUTED
         else:
             title,tone={
-                "waiting":("等待遊戲啟動",DIM), "hidden":("遊戲已最小化",DIM),
-                "other":("等待地圖畫面",DIM), "error":("擷取暫停",GOLD),
-                "map_lost":("大地圖定位中",GOLD), "mini_lost":("小地圖定位中",GOLD),
-                "map":("大地圖已對齊",MINT), "mini":("小地圖已定位",MINT)
-            }.get(r.mode,("正在連線",DIM))
+                "waiting":("等待遊戲啟動",MUTED), "hidden":("遊戲已最小化",MUTED),
+                "other":("等待地圖畫面",MUTED), "error":("擷取暫停",MUTED),
+                "map_lost":("大地圖定位中",MUTED), "mini_lost":("小地圖定位中",MUTED),
+                "map":("大地圖已對齊",ACCENT), "mini":("小地圖已定位",ACCENT)
+            }.get(r.mode,("正在連線",MUTED))
         if r and r.pose and not self.opt("auto"):
-            title,tone="自動記錄已暫停",GOLD
+            title,tone="自動記錄已暫停",MUTED
         if self.status.text()!=title:
             self.status.setText(title)
             self.dot.setStyleSheet(f"color:{tone};font-size:14px;")
@@ -758,15 +823,18 @@ class Window(QMainWindow):
         elif r and r.mode=="mini" and r.player and self.zone==r.zone:
             target=self.book.target(r)
             if not target:
-                hint="本區已跑完　·　可刷新開始下一輪"
+                hint=("本區沒有符合的點位　·　請調整圖層"
+                      if not self.book.show_stars and not self.book.count(r.zone)[1]
+                      else "本區已跑完　·　可刷新開始下一輪")
             else:
-                hint=f"下一站 {target.key}　·　{target.direction}方約 {target.metres} m"
+                hint=f"下一站 {target.label}　·　{target.direction}方約 {target.metres} m"
                 if self.opt("front") and target.metres<=self.opt("near_limit"):
                     hint+="　·　近距離看小地圖"
                 elif self.opt("front") and r.heading is None:
                     hint+="　·　等待視角"
         else:
-            hint="右鍵修正星彩路段　·　滾輪縮放" if self.book.show_stars else "點一下打勾　·　右鍵補點　·　滾輪縮放"
+            hint=("滑鼠停留查看名稱　·　點一下切換已訪" if self.book.uses_index else
+                  "右鍵修正星彩路段　·　滾輪縮放" if self.book.show_stars else "點一下打勾　·　右鍵補點　·　滾輪縮放")
         if self.hint.text()!=hint:
             self.hint.setText(hint)
             self.hint.setToolTip(hint)
@@ -774,21 +842,22 @@ class Window(QMainWindow):
     def accept(self,r):
         if self.closing:
             return
-        if self.live and r.pose and time.monotonic()-r.stamp > .76:
+        if self.live and r.pose and (r.stamp < self.mode_since or time.monotonic()-r.stamp > .76):
             return
         self.current=r
         if self.opt("follow") and r.zone:
             self.change_zone(r.zone)
-        trail=self.book.patrol.get(r.zone)
+        trail=self.book.patrol.get(r.zone) if self.book.show_stars else None
         old=trail.revision if trail else None
         ids=self.book.ingest(r)
         painted=trail and old!=trail.revision
         if ids:
             self.refresh_view()
             count,total=self.book.count(r.zone)
-            note="、".join(ids)+f"　已去過　{count} / {total}"
+            what=self.book.label_for(r.zone,ids[0]) if len(ids)==1 else f"{len(ids)} 個點位"
+            note=what+f"　已訪　{count} / {total}"
             if count==total and self.book.show_stars:
-                note="本區蛋點和星彩已跑完" if trail.done else "本區蛋點已跑完　·　開始導星彩"
+                note="本區點位和星彩已跑完" if trail.done else "本區點位已跑完　·　開始導星彩"
             self.note(note,2.0,self.opt("toast") and self.opt("overlay"))
         else:
             if painted and self.zone==r.zone:

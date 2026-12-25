@@ -1,13 +1,13 @@
 """Coordinate conversions and the two independently calibrated user maps."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 import json
 import math
 
 ASSETS = Path(__file__).resolve().parent / "assets"
-VERSION = "3.2.0"
+VERSION = "3.4.4"
 RAW = json.loads((ASSETS / "points.json").read_text("utf-8"))
 
 
@@ -17,6 +17,13 @@ class Spot:
     x: float
     y: float
     kind: str = "normal"
+    title: str = ""
+    layer: str = ""
+    portrait: bytes = field(default=b"", repr=False, compare=False)
+
+    @property
+    def label(self):
+        return self.title or self.key
 
     @property
     def xy(self):
@@ -34,6 +41,12 @@ class Target:
     angle: float
     metres: int
     on_mini: bool
+    title: str = ""
+    portrait: bytes = field(default=b"", repr=False, compare=False)
+
+    @property
+    def label(self):
+        return self.title or self.key
 
     @property
     def direction(self):

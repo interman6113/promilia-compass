@@ -1,6 +1,7 @@
 """Live itinerary over the entire active region. The game is never controlled."""
 from __future__ import annotations
 from dataclasses import dataclass
+from heapq import nsmallest
 import logging
 import math
 import threading
@@ -11,6 +12,9 @@ from atlas import REGIONS, Spot
 from pathsolve import distances, quick_path, exact_path, length
 
 LOG=logging.getLogger("eggmap")
+FULL_ROUTE_LIMIT=80
+ESTIMATE_LIMIT=400
+LOCAL_STOPS=40
 
 
 def exposed(costs, xy):
@@ -56,14 +60,19 @@ class Route:
     def target(self):
         return self.stops[0] if self.stops else None
 
+    @property
+    def preview(self):
+        """Avoid filling a zoomed-out map with hundreds of segments."""
+        return self.stops[:LOCAL_STOPS] if len(self.stops)>FULL_ROUTE_LIMIT else self.stops
 
-def problem(zone,origin,options,previous=()):
+
+def problem(zone,origin,options,previous=(),cancel=lambda:False):
     unit=REGIONS[zone].units
     xy=np.array([p.xy for p in options],float).reshape((-1,2))/unit
     matrix=distances(xy,np.array(origin)/unit)
     index={p.key:i for i,p in enumerate(options)}
     retained=[index[p.key] for p in previous if p.key in index]
-    initial=quick_path(matrix,retained)
+    initial=quick_path(matrix,retained,cancel)
     return matrix,xy,initial
 
 
@@ -104,24 +113,49 @@ class Planner:
         self.thread=None
         self.at=-1.e6
 
+    def clear(self):
+        """Discard both pending work and warm starts from a different selection."""
+        with self.changed:
+            self.generation+=1
+            self.request=self.result=None
+            self.route=self.signature=None
+            self.at=-1.e6
+
+    def _queue(self,n,origin,options,edge,previous,initial=None):
+        with self.changed:
+            self.request=(self.generation,n,origin,options,edge,previous,initial)
+            if self.thread is None:
+                self.thread=threading.Thread(target=self._work,name="remaining-stops",daemon=True)
+                self.thread.start()
+            self.changed.notify_all()
+
     def _work(self):
         while True:
             with self.changed:
                 self.changed.wait_for(lambda:self.request is not None or self.closing)
                 if self.closing:
                     return
-                number,params=self.request
+                number,n,origin,options,edge,previous,initial=self.request
                 self.request=None
             def cancelled():
                 return self.closing or self.generation!=number
             try:
                 if cancelled():
                     continue
-                route=optimize(*params,cancel=cancelled)
+                if initial is None:
+                    # A few hundred chests/puzzles fit the matrix but the full
+                    # multi-start search would stall drawing on the UI thread.
+                    _,_,order=problem(n,origin,options,previous,cancel=cancelled)
+                    if cancelled():
+                        continue
+                    route=Route(n,origin,tuple(options[i] for i in order),"estimate")
+                else:
+                    route=optimize(n,origin,options,*initial,edge,cancel=cancelled)
             except Exception:
-                LOG.exception("Exact route solver unavailable, retaining full heuristic path")
-                n,origin,options,_,_,indices,_=params
-                route=Route(n,origin,tuple(options[i] for i in indices),"estimate")
+                LOG.exception("Unable to optimise route, retaining initial path")
+                if initial is None:
+                    continue
+                route=Route(n,origin,tuple(options[i] for i in initial[2]),"estimate")
             with self.changed:
                 if not cancelled():
                     self.result=(number,route)
@@ -163,16 +197,29 @@ class Planner:
         if not options:
             self.route=Route(n,origin,(),"done")
             return self.route
+        if len(options)>FULL_ROUTE_LIMIT:
+            # Preserve the good remaining path between visits while refining it.
+            # If a different set was chosen, start with a bounded local preview.
+            if len(options)<=ESTIMATE_LIMIT:
+                self._queue(n,origin,options,edge,previous)
+                if len(previous)>=len(options) and not self._deviated(origin):
+                    keys={p.key for p in options}
+                    kept=tuple(p for p in previous if p.key in keys)
+                    if len(kept)==len(options):
+                        self.route=Route(n,origin,kept,"estimate")
+                        return self.route
+            # Dense gathering layers can have thousands of stops. Never allocate
+            # a full pairwise matrix. Refill the route after each visit.
+            x,y=origin
+            nearby=nsmallest(LOCAL_STOPS,options,key=lambda p:(p.x-x)**2+(p.y-y)**2)
+            _,_,order=problem(n,origin,nearby,previous)
+            self.route=Route(n,origin,tuple(nearby[i] for i in order),"local")
+            return self.route
         cost,xy,seed=problem(n,origin,options,previous)
         state="shortest" if len(options)<=2 else "planning"
         self.route=Route(n,origin,tuple(options[i] for i in seed),state)
         if state=="planning":
-            with self.changed:
-                self.request=(self.generation,(n,origin,options,cost,xy,seed,bool(edge)))
-                if self.thread is None:
-                    self.thread=threading.Thread(target=self._work,name="remaining-stops",daemon=True)
-                    self.thread.start()
-                self.changed.notify_all()
+            self._queue(n,origin,options,bool(edge),previous,(cost,xy,seed))
         return self.route
 
     def stop(self):

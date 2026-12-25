@@ -27,3 +27,5 @@ previous.json
 Thumbs.db
 .vscode/
 .idea/
+assets/local-layers.json
+assets/local-layers.tmp

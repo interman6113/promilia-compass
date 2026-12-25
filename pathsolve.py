@@ -4,9 +4,11 @@ import time
 import numpy as np
 
 
-def _reverse_tours(order, costs):
+def _reverse_tours(order, costs, cancel):
     order=np.asarray(order,dtype=np.intp)
     for _ in range(100):
+        if cancel():
+            break
         i=order[:-1]
         j=order[1:]
         d=costs[i,j]
@@ -27,15 +29,19 @@ def distances(points,origin):
     return out
 
 
-def quick_path(costs,previous=()):
+def quick_path(costs,previous=(),cancel=lambda:False):
     """Always have a complete usable path before asking the exact solver."""
     n=len(costs)
     if n<=3:
         return tuple(range(n-2))
     best=None
     if len(previous)==n-2 and set(previous)==set(range(n-2)):
-        best=_reverse_tours([0]+[int(x)+1 for x in previous]+[n-1],costs)
+        best=_reverse_tours([0]+[int(x)+1 for x in previous]+[n-1],costs,cancel)
     for first in np.argsort(costs[0,1:-1])[:6]+1:
+        if cancel():
+            if best is None:
+                return tuple(range(n-2))
+            break
         order=[0,first]
         used=np.zeros(n,bool)
         used[[0,first,n-1]]=True
@@ -45,7 +51,7 @@ def quick_path(costs,previous=()):
             p=int(c.argmin())
             used[p]=True
             order.append(p)
-        score,path=_reverse_tours(order+[n-1],costs)
+        score,path=_reverse_tours(order+[n-1],costs,cancel)
         if best is None or score<best[0]:
             best=score,path
     return tuple(int(i)-1 for i in best[1][1:-1])
@@ -94,6 +100,12 @@ def exact_path(costs,seed,seconds=1.4,cancel=lambda:False):
     m=len(i)
     solver=hp.Highs()
     solver.setOptionValue("output_flag",False)
+    # Also stop inside a long native solve when a different layer is selected.
+    def interrupt_if_obsolete(event):
+        if cancel():
+            event.interrupt()
+    solver.cbSimplexInterrupt.subscribe(interrupt_if_obsolete)
+    solver.cbMipInterrupt.subscribe(interrupt_if_obsolete)
     solver.setOptionValue("threads",1)
     solver.setOptionValue("mip_rel_gap",.00000001)
     solver.setOptionValue("random_seed",17)
@@ -117,6 +129,8 @@ def exact_path(costs,seed,seconds=1.4,cancel=lambda:False):
             break
         solver.setOptionValue("time_limit",max(.01,remaining))
         solver.run()
+        if cancel():
+            break
         status=solver.getModelStatus()
         solved=status==hp.HighsModelStatus.kOptimal
         values=solver.getSolution()

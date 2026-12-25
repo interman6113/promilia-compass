@@ -10,8 +10,10 @@ from PyQt5.QtGui import QPainter,QPainterPath,QColor,QImage,QPixmap,QPen
 from PyQt5.QtWidgets import QWidget,QToolTip,QMenu
 
 from atlas import ASSETS,REGIONS
+from ui_theme import BASE, CONTROL
 from ink import icon_egg,player_dot,line,itinerary,patrol_lines,patrol_ring,PATROL_NEW
 from patrol import TRACES, MAX_RADIUS
+from layers import visible_markers
 
 
 @lru_cache(maxsize=4)
@@ -57,7 +59,7 @@ class MapView(QWidget):
         self.hover=""
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
-        self.setAccessibleName("蛋點與星彩巡查地圖")
+        self.setAccessibleName("導航圖層與星彩巡查地圖")
         self.setMinimumSize(270,165)
         self.set_zone(book.settings["zone"])
 
@@ -71,7 +73,8 @@ class MapView(QWidget):
 
     def set_layers(self):
         n=self.zone
-        self.pic=terrain(n,self.book.show_stars)
+        extended=self.book.show_stars or self.book.uses_index
+        self.pic=terrain(n,extended)
         l,t,r,b=self.reg.bounds
         if self.book.show_stars:
             # The patrol extends beyond the old egg screenshot on both maps.
@@ -80,6 +83,15 @@ class MapView(QWidget):
             x1,y1=self.reg.to_ref(*xy.max(axis=0))
             pad=MAX_RADIUS*self.reg.units*max(self.reg.ax,self.reg.ay)+3
             l,t,r,b=min(l,x0-pad),min(t,y0-pad),max(r,x1+pad),max(b,y1+pad)
+        if extended:
+            if self.book.uses_index:
+                # The egg screenshot crops the edges. Use the wider reference and
+                # keep markers outside the visible artwork reachable as well.
+                pts=self.book.spots(n)
+                if pts:
+                    x0,y0=self.reg.to_ref(min(p.x for p in pts),min(p.y for p in pts))
+                    x1,y1=self.reg.to_ref(max(p.x for p in pts),max(p.y for p in pts))
+                    l,t,r,b=min(l,x0-14),min(t,y0-14),max(r,x1+14),max(b,y1+14)
             sx,sy,ox,oy=TRACES[n]["view"]
             x,y=self.reg.to_world(l,t)
             x2,y2=self.reg.to_world(r,b)
@@ -123,7 +135,7 @@ class MapView(QWidget):
             pos=QPointF(self.width()/2,self.height()/2)
         orig=self.reg.to_ref(*self.at(pos))
         before=self.zoom
-        self.zoom=max(1.,min(7.5,self.zoom*factor))
+        self.zoom=max(1.,min(16. if self.book.uses_index else 7.5,self.zoom*factor))
         if self.zoom==before:
             return
         z,_,_=self.geo()
@@ -148,17 +160,32 @@ class MapView(QWidget):
             self.change_zoom(math.pow(1.22,steps),e.position())
         e.accept()
 
-    def hits(self,pos):
-        if not self.book.show_eggs:
-            return None
+    def markers(self):
+        if not self.book.show_points:
+            return []
         z,dx,dy=self.geo()
-        radius=max(9,min(15,z*9))
-        matches=[]
+        checked=set(self.book.zones[self.zone]["checked"])
+        route=self.book.route
+        focus=route.target.key if route and route.zone==self.zone and route.target else ""
+        visible=[]
         for p in self.book.spots(self.zone):
-            if self.book.settings["hide"] and p.key in self.book.zones[self.zone]["checked"]:
+            seen=p.key in checked
+            if self.book.settings["hide"] and seen:
                 continue
             x,y=self.reg.to_ref(*p.xy)
-            d=math.hypot(x*z+dx-pos.x(),y*z+dy-pos.y())
+            x,y=x*z+dx,y*z+dy
+            if -20<x<self.width()+20 and -20<y<self.height()+20:
+                visible.append((p,x,y,seen))
+        if not self.book.uses_index:
+            return visible
+        return visible_markers(visible,focus,max(17,min(24,15*z)))
+
+    def hits(self,pos):
+        z,_,_=self.geo()
+        radius=max(9,min(15,z*9))
+        matches=[]
+        for p,x,y,seen in self.markers():
+            d=math.hypot(x-pos.x(),y-pos.y())
             if d<=radius:
                 matches.append((d,p))
         return min(matches,key=lambda v:v[0])[1] if matches else None
@@ -219,7 +246,7 @@ class MapView(QWidget):
             self.hover=k
             if p:
                 state="已去過" if k in self.book.zones[self.zone]["checked"] else "未去過"
-                QToolTip.showText(e.globalPos(),f"{k}　{state}　·　點一下切換",self)
+                QToolTip.showText(e.globalPos(),f"{p.label}　{state}　·　點一下切換",self)
                 self.setCursor(Qt.PointingHandCursor)
             elif i is not None:
                 state="已巡過" if self.book.patrol[self.zone].mask[i] else "未巡過"
@@ -260,9 +287,9 @@ class MapView(QWidget):
         p.setRenderHint(QPainter.SmoothPixmapTransform)
         area=QRectF(self.rect()).adjusted(.7,.7,-.7,-.7)
         border=QPainterPath()
-        border.addRoundedRect(area,12,12)
+        border.addRoundedRect(area,7,7)
         p.setClipPath(border)
-        p.fillRect(self.rect(),QColor("#0b191a"))
+        p.fillRect(self.rect(),QColor(BASE))
         z,dx,dy=self.geo()
         l,t,r,b=self.bounds
         full=QRectF(l*z+dx,t*z+dy,(r-l)*z,(b-t)*z)
@@ -281,8 +308,7 @@ class MapView(QWidget):
             p.fillPath(shade.subtracted(hole),QColor(0,18,20,48))
             p.setPen(line(QColor(220,255,246,182),1.2))
             p.drawRect(rect)
-        checked=set(self.book.zones[self.zone]["checked"])
-        pts=self.book.spots(self.zone) if self.book.show_eggs else []
+        pts=self.markers()
         route=self.book.route
         guide=None
         if self.book.show_stars:
@@ -299,27 +325,25 @@ class MapView(QWidget):
             guide=self.book.star_aim(self.zone,player)
             join=()
             if guide:
-                pts.append(guide)
+                pts.append((guide,*project(guide.xy),False))
                 if self.book.settings["route_lines"]:
                     join=(project(player),project(guide.xy))
             patrol_lines(p,parts,PATROL_NEW[self.zone],max(.68,min(1.25,.55*z+.34)),join)
-        if (self.book.show_eggs and not self.book.guiding_stars(self.zone) and
-                route and route.zone==self.zone and route.target and self.book.settings["route_lines"]):
+        if (self.book.show_points and not self.book.guiding_stars(self.zone) and
+                route and route.zone==self.zone and route.target):
             guide=route.target
-            start=self.book.last_player.get(self.zone,route.origin)
-            points=[self.reg.to_ref(*xy) for xy in [start]+[s.xy for s in route.stops]]
-            itinerary(p,[(x*z+dx,y*z+dy) for x,y in points],max(.61,min(1.,.52*z+.16)))
+            if self.book.settings["route_lines"]:
+                start=self.book.last_player.get(self.zone,route.origin)
+                points=[self.reg.to_ref(*xy) for xy in [start]+[s.xy for s in route.preview]]
+                itinerary(p,[(x*z+dx,y*z+dy) for x,y in points],max(.61,min(1.,.52*z+.16)))
         size=max(.56,min(1.05,.5*z+.204))
-        for pt in sorted(pts,key=lambda a:(a.key==self.hover,a.key not in checked)):
-            visited=pt.key in checked
-            if visited and self.book.settings["hide"]:
-                continue
-            a,b0=self.reg.to_ref(*pt.xy)
-            x,y=a*z+dx,b0*z+dy
+        for pt,x,y,visited in sorted(pts,key=lambda a:(a[0].key==self.hover,
+                                     bool(guide and a[0].key==guide.key),not a[3])):
             if not (-24<x<self.width()+24 and -24<y<self.height()+24):
                 continue
             icon_egg(p,x,y,size*(1.19 if pt.key==self.hover else 1.0),
-                     pt.kind,visited,emphasis=pt.key==self.hover or (guide and guide.key==pt.key),subdued=visited)
+                     pt.kind,visited,emphasis=pt.key==self.hover or (guide and guide.key==pt.key),
+                     subdued=visited,portrait=pt.portrait)
         if v and v.zone==self.zone and v.player:
             x,y=self.reg.to_ref(*v.player)
             x,y=x*z+dx,y*z+dy
@@ -327,6 +351,6 @@ class MapView(QWidget):
             player_dot(p,x,y,rad,.81)
         p.setClipping(False)
         p.setBrush(Qt.NoBrush)
-        p.setPen(line("#395957",1.2))
+        p.setPen(line(CONTROL,1.2))
         p.drawPath(border)
         p.end()

@@ -6,6 +6,7 @@ import math
 from PyQt5.QtCore import Qt, QPointF, QRectF, QSize
 from PyQt5.QtGui import (QBrush, QColor, QFont, QIcon, QLinearGradient, QPainter, QPainterPath,
                          QPen, QPixmap, QPolygonF, QRadialGradient)
+import ui_theme
 
 TEXT = "#f1f6f2"
 DIM = "#a5bcb7"
@@ -14,6 +15,11 @@ GOLD = "#ffda8b"
 INK = "#102624"
 PATROL_NEW = {"west": "#ffdc41", "east": "#ff993e"}
 LILAC = "#e1c2ff"
+LAYER_TONES = {
+    "chest": "#ffd080", "puzzle": "#89dcff", "gather": "#b8ee83",
+    "kibo": "#ffa99e", "boss": "#ff8688", "challenge": "#dbb4ff",
+    "collect": "#ffb6e7", "facility": "#e1dad3", "tele": "#84efe5",
+}
 COLORS = {
     "normal": ("#fffdeb","#ffe28b","#efac48","#955922"),
     "stripe": ("#fff3da","#ffc89d","#ed865c","#a34931"),
@@ -137,7 +143,87 @@ def egg_path():
     return q
 
 
-def icon_egg(p, x, y, size=1., kind="normal", checked=False, emphasis=False, subdued=False):
+def layer_glyph(p, kind, *, monochrome=False):
+    """Small high-contrast pictograms shared by the list, map and navigation."""
+    tone=ui_theme.MUTED if monochrome else LAYER_TONES[kind]
+    if not monochrome:
+        p.setPen(line("#0b2025",4.2))
+        p.setBrush(QColor("#132931"))
+        p.drawEllipse(QPointF(),10.9,10.9)
+        p.setPen(line(tone,1.6))
+        p.drawEllipse(QPointF(),10.8,10.8)
+    p.setBrush(QColor(tone))
+    p.setPen(Qt.NoPen)
+    if kind=="chest":
+        p.drawRoundedRect(QRectF(-7,-5.8,14,11.6),2.3,2.3)
+        p.setPen(line(ui_theme.BASE if monochrome else "#57351d",1.7))
+        p.drawLine(QPointF(-7,-1),QPointF(7,-1))
+        p.drawRoundedRect(QRectF(-1.6,-1.8,3.2,3.8),.7,.7)
+    elif kind=="puzzle":
+        p.drawPath(path([(0,-8),(8,0),(0,8),(-8,0)],True))
+        p.setPen(line(ui_theme.BASE if monochrome else "#15526d",2.1))
+        p.setBrush(Qt.NoBrush)
+        p.drawEllipse(QPointF(),3.1,3.1)
+    elif kind=="gather":
+        leaf=QPainterPath(QPointF(-4.5,4.5))
+        leaf.cubicTo(-9,-3,1,-6,6,-6)
+        leaf.cubicTo(6,1,3,8,-4.5,4.5)
+        p.drawPath(leaf)
+        p.setPen(line(ui_theme.BASE if monochrome else "#396639",1.7))
+        p.drawLine(QPointF(-5,5),QPointF(2.5,-2))
+        p.setPen(line(tone,1.8))
+        p.drawLine(QPointF(-6.6,6.6),QPointF(-4,4))
+    elif kind=="kibo":
+        for x,y in ((-5.6,-1.9),(-2.1,-5.1),(2.1,-5.1),(5.6,-1.9)):
+            p.drawEllipse(QPointF(x,y),1.65,2.1)
+        p.drawEllipse(QPointF(0,3.3),4.9,3.5)
+    elif kind=="challenge":
+        p.drawPath(path([(-4,7),(-4,-7),(6,-4),(-2,0),(-2,7)],True))
+    elif kind=="boss":
+        p.drawPath(path([(-7,-4),(-3,-1),(0,-7),(3,-1),(7,-4),(5,5),(-5,5)],True))
+    elif kind=="tele":
+        p.drawPath(path([(0,-8),(6,6),(0,3),(-6,6)],True))
+    elif kind=="facility":
+        p.drawPath(path([(-8,0),(0,-7),(8,0),(6,0),(6,6),(1.5,6),
+                         (1.5,1),(-1.5,1),(-1.5,6),(-6,6),(-6,0)],True))
+    else:
+        star(p,0,0,8,tone)
+
+
+@lru_cache(maxsize=220)
+def portrait_pixmap(data):
+    image = QPixmap()
+    if not image.loadFromData(data,"PNG") or image.width()!=64 or image.height()!=64:
+        return None
+    return image
+
+
+@lru_cache(maxsize=220)
+def layer_icon(kind,portrait=b""):
+    avatar = portrait_pixmap(portrait) if portrait else None
+    if avatar is not None:
+        tile = QPixmap(72,72)
+        tile.fill(Qt.transparent)
+        p = QPainter(tile)
+        p.setRenderHints(QPainter.Antialiasing|QPainter.SmoothPixmapTransform)
+        p.setBrush(QColor(ui_theme.TEXT))
+        p.setPen(Qt.NoPen)
+        p.drawRoundedRect(QRectF(1,1,70,70),14,14)
+        p.drawPixmap(4,4,avatar)
+        p.end()
+        return QIcon(tile)
+    img=QPixmap(48,48)
+    img.fill(Qt.transparent)
+    painter=QPainter(img)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.translate(24,24)
+    painter.scale(2,2)
+    layer_glyph(painter,kind,monochrome=True)
+    painter.end()
+    return QIcon(img)
+
+
+def icon_egg(p, x, y, size=1., kind="normal", checked=False, emphasis=False, subdued=False, portrait=b""):
     p.save()
     p.translate(x,y)
     p.scale(size,size)
@@ -172,6 +258,21 @@ def icon_egg(p, x, y, size=1., kind="normal", checked=False, emphasis=False, sub
         p.drawEllipse(QPointF(0,.2),9.2,9.2)
         p.setPen(line("#f0fff9",3.0))
         p.drawPath(path([(-4.8,.1),(-1.65,3.3),(5.0,-3.45)]))
+        p.restore()
+        return
+    avatar=portrait_pixmap(portrait) if portrait else None
+    if avatar is not None:
+        p.setPen(line("#102626",4.))
+        p.setBrush(QColor("#fffaed"))
+        p.drawRoundedRect(QRectF(-10,-10,20,20),5,5)
+        p.setPen(line(LAYER_TONES.get(kind,GOLD),1.6))
+        p.drawRoundedRect(QRectF(-10,-10,20,20),5,5)
+        p.setRenderHint(QPainter.SmoothPixmapTransform,True)
+        p.drawPixmap(QRectF(-9.7,-9.7,19.4,19.4),avatar,QRectF(avatar.rect()))
+        p.restore()
+        return
+    if kind in LAYER_TONES:
+        layer_glyph(p,kind)
         p.restore()
         return
     pale, mid, warm, spot = COLORS.get(kind, COLORS["normal"])

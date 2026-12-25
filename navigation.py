@@ -8,7 +8,7 @@ from PyQt5.QtGui import QColor, QFont, QLinearGradient, QRadialGradient
 
 from atlas import Target
 from heading import relative_angle
-from ink import GOLD, TEXT, LILAC, font, icon_egg, line, path
+from ink import GOLD, TEXT, LILAC, LAYER_TONES, font, icon_egg, line, path
 
 
 @dataclass(frozen=True)
@@ -82,9 +82,12 @@ def _turn(p,f,legibility):
     p.setFont(font(17,QFont.Bold))
     p.drawText(QRectF(-57,-24,114,26),Qt.AlignCenter,text)
     p.setPen(QColor(TEXT))
-    p.setFont(font(13,QFont.DemiBold,f.destination.kind!="patrol"))
-    p.drawText(QRectF(-58,0,116,21),Qt.AlignCenter,
-               f"{f.destination.key}   ~{f.destination.metres} m")
+    p.setFont(font(12 if f.destination.title else 13,QFont.DemiBold,
+                   not f.destination.title and f.destination.kind!="patrol"))
+    distance=f"  ~{f.destination.metres} m"
+    metrics=p.fontMetrics()
+    label=metrics.elidedText(f.destination.label,Qt.ElideRight,113-metrics.horizontalAdvance(distance))
+    p.drawText(QRectF(-58,0,116,21),Qt.AlignCenter,label+distance)
     p.restore()
 
 
@@ -147,15 +150,17 @@ def navigation(p,f,w,h,legibility=1.):
     p.drawPath(diamond)
     p.setPen(line("#ffe8aa",2.4))
     p.drawPath(diamond)
-    icon_egg(p,0,-30,1.06,f.destination.kind)
-    _surface(p,QRectF(-63,-87,126,29),13)
+    icon_egg(p,0,-30,1.06,f.destination.kind,portrait=f.destination.portrait)
+    extra=32 if f.destination.title else 0
+    _surface(p,QRectF(-63-extra,-87,126+extra*2,29),13)
     patrol=f.destination.kind=="patrol"
-    p.setFont(font(14,QFont.Bold,not patrol))
-    p.setPen(QColor(LILAC if patrol else GOLD))
-    p.drawText(QRectF(-59,-87,45,29),Qt.AlignCenter,f.destination.key)
+    p.setFont(font(14,QFont.Bold,not patrol and not extra))
+    p.setPen(QColor(LILAC if patrol else LAYER_TONES.get(f.destination.kind,GOLD)))
+    label=p.fontMetrics().elidedText(f.destination.label,Qt.ElideRight,42+extra*2)
+    p.drawText(QRectF(-59-extra,-87,45+extra*2,29),Qt.AlignCenter,label)
     p.setPen(line(QColor(221,237,217,137),1))
-    p.drawLine(QPointF(-13,-79),QPointF(-13,-66))
+    p.drawLine(QPointF(-13+extra,-79),QPointF(-13+extra,-66))
     p.setPen(QColor(TEXT))
-    p.setFont(font(16,QFont.Bold,True))
-    p.drawText(QRectF(-12,-87,72,29),Qt.AlignCenter,f"~{f.destination.metres} m")
+    p.setFont(font(14 if f.destination.metres>=1000 else 16,QFont.Bold,True))
+    p.drawText(QRectF(-12+extra,-87,72,29),Qt.AlignCenter,f"~{f.destination.metres} m")
     p.restore()

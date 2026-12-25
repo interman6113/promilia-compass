@@ -11,5 +11,11 @@ https://github.com/interman6113/promilia-compass
 定位校準使用遊戲視窗地圖畫面，以及 PromiliaDex 上新芽山谷和弗利斯城邦的地形與地標資料。
 https://promiliadex.com/zh-tw/map/sprout-valley/
 https://promiliadex.com/zh-tw/map/fleece-city/
+本機索引的點位、每日寶箱、奇波頭像、屬性圖示與家園工種來自藍色星原攻略 Wiki。
+https://azurpromiliawiki.net/zh-tw/map/
+https://azurpromiliawiki.net/zh-tw/kibo/
+黃羽阿爾比、巨刺兇鳥的縮圖來自 PromiliaDex 新芽山谷地圖。
+https://promiliadex.com/zh-tw/map/sprout-valley/
+本機索引不包含攻略文章、使用者收藏或遊戲帳號資料。縮圖與其他遊戲美術權利歸原權利人。
 地圖畫面 © Manjuu。此為非官方的本機個人輔助工具，與遊戲官方及地圖網站無隸屬關係。
 

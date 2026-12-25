@@ -1,6 +1,6 @@
 """Pure overlay layout + a click-through topmost window restricted to game focus."""
 from __future__ import annotations
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import time
 from PyQt5.QtCore import Qt, QPointF, QRectF, QTimer
@@ -9,8 +9,9 @@ from PyQt5.QtWidgets import QWidget
 
 from atlas import Target
 from desktop import user, client, is_visible_game, overlay_style, place_top
-from ink import (icon_egg, line, font, TEXT, MINT, GOLD, LILAC, PATROL_NEW,
+from ink import (icon_egg, line, font, TEXT, MINT, GOLD, LILAC, PATROL_NEW, LAYER_TONES,
                  path, itinerary, patrol_lines, patrol_ring)
+from layers import visible_markers
 from navigation import Front, project, navigation
 
 
@@ -21,6 +22,7 @@ class Stamp:
     key: str
     kind: str
     checked: bool
+    portrait: bytes = field(default=b"",repr=False,compare=False)
 
 
 @dataclass(frozen=True)
@@ -49,6 +51,8 @@ class Plan:
     join: tuple = ()
     centre: tuple = ()
     footprint: tuple = ()
+    point_label: str = "蛋點"
+    daily_count: str = ""
 
     @property
     def label_scale(self):
@@ -86,7 +90,7 @@ def layout(r, book, toast=""):
     if not big and not any(opts[k] for k in ("mini","guide","front","tally")) and not toast:
         return None
     pins=[]
-    ctext=badge=""
+    ctext=badge=daily_count=""
     guide=None
     front=None
     tally=False
@@ -95,11 +99,15 @@ def layout(r, book, toast=""):
     patrol=join=centre=footprint=()
     star_count=trail_color=""
     if r.pose and opts["overlay"]:
-        seen=book.zones[r.zone]["checked"]
-        total=book.spots(r.zone) if book.show_eggs else []
-        if book.show_eggs:
-            done,count=book.count(r.zone)
-            ctext=f"{done} / {count}"
+        seen=set(book.zones[r.zone]["checked"])
+        total=book.spots(r.zone) if book.show_points else []
+        if book.show_daily:
+            done,boxes=book.daily_count(r.zone)
+            daily_count=f"{done} / {boxes}"
+        if book.show_eggs or book.has_layers:
+            listed=book.egg_spots(r.zone) if book.show_daily else total
+            done=sum(s.key in seen for s in listed)
+            ctext=f"{done} / {len(listed)}"
         badge="本輪已去過" if opts["auto"] else "記錄已暫停"
         if book.show_stars:
             trail=book.patrol[r.zone]
@@ -131,13 +139,15 @@ def layout(r, book, toast=""):
             if opts["front"]:
                 front=project(target,r.heading,w/ui,h/ui,opts["near_limit"])
         route=book.route
-        if (big and book.show_eggs and not book.guiding_stars(r.zone) and
-                opts["route_lines"] and route and route.zone==r.zone and route.target):
-            start=r.player or book.last_player.get(r.zone,route.origin)
-            coords=[start]+[s.xy for s in route.stops]
-            track=tuple((round(x/ui,1),round(y/ui,1)) for x,y in
-                        (r.pose.screen(*xy) for xy in coords))
+        if (big and book.show_points and not book.guiding_stars(r.zone) and
+                route and route.zone==r.zone and route.target):
             focus=route.target.key
+            if opts["route_lines"]:
+                start=r.player or book.last_player.get(r.zone,route.origin)
+                coords=[start]+[s.xy for s in route.preview]
+                track=tuple((round(x/ui,1),round(y/ui,1)) for x,y in
+                            (r.pose.screen(*xy) for xy in coords))
+        candidates=[]
         for spot in total:
             checked=spot.key in seen
             if checked and opts["hide"]:
@@ -155,14 +165,19 @@ def layout(r, book, toast=""):
                 radius=math.hypot(px-cx,py-cy)/ui
                 if radius>80 or radius<10:
                     continue
-            pins.append(Stamp(round(x,1),round(y,1),spot.key,spot.kind,checked))
+            candidates.append((spot,x,y,checked))
+        if book.uses_index:
+            candidates=visible_markers(candidates,focus,(26 if big else 16)*scale)
+        pins=[Stamp(round(x,1),round(y,1),spot.key,spot.kind,checked,spot.portrait)
+              for spot,x,y,checked in candidates]
     elif r.mode=="map_lost" and opts["overlay"]:
         badge="等待地圖對齊"
     if not big and not (pins or toast or guide or tally or front or patrol):
         return None
     return Plan(w,h,ui,scale,r.mode,tuple(pins),ctext,badge,toast,
                 not opts["auto"],not opts["overlay"],guide,front,opts["arrows"]*.01,
-                track,focus,r.side,tally,patrol,trail_color,star_count,join,centre,footprint)
+                track,focus,r.side,tally,patrol,trail_color,star_count,join,centre,footprint,
+                book.point_label,daily_count)
 
 
 def _chip(p, rect):
@@ -179,8 +194,15 @@ def corner_transform(p,scale):
 
 def progress_chip(p, plan, big=False):
     p.save()
-    both=bool(plan.count and plan.star_count)
-    height=59 if both else 31
+    rows=[row for row in ((plan.count,plan.point_label,"normal",MINT),
+                         (plan.daily_count,"寶箱","chest",GOLD),
+                         (plan.star_count,"星彩","patrol",LILAC)) if row[0]]
+    if not rows:
+        p.restore()
+        return
+    # Keep the top row visible even at the maximum label scale on 720p.
+    height={1:31,2:59,3:70}[len(rows)]
+    step=height/len(rows)
     if big:
         p.translate(54,103)
         p.scale(plan.label_scale,plan.label_scale)
@@ -189,21 +211,22 @@ def progress_chip(p, plan, big=False):
         corner_transform(p,plan.label_scale)
         p.translate(273,98-height)
     _chip(p,QRectF(0,0,174,height))
-    if both:
-        p.setPen(line(QColor(198,230,225,60),.7))
-        p.drawLine(QPointF(10,29.5),QPointF(164,29.5))
-    for stars,txt in [(False,plan.count),(True,plan.star_count)]:
-        if not txt:
-            continue
-        y=28 if stars and both else 0
-        icon_egg(p,16,y+15.5,.76,"patrol" if stars else "normal",not stars)
+    for i,(txt,title,kind,tone) in enumerate(rows):
+        y=i*step
+        if i:
+            p.setPen(line(QColor(198,230,225,60),.7))
+            p.drawLine(QPointF(10,y),QPointF(164,y))
+        icon_egg(p,16,y+step/2,.66 if len(rows)==3 else .76,kind,kind=="normal")
         p.setPen(QColor(TEXT if not plan.paused else GOLD))
         p.setFont(font(13,QFont.Bold))
-        label=("星彩已巡" if stars else "蛋點已訪") if not plan.paused else ("星彩暫停" if stars else "蛋點暫停")
-        p.drawText(QRectF(32,y,65,31),Qt.AlignLeft|Qt.AlignVCenter,label)
-        p.setPen(QColor(LILAC if stars else MINT))
-        p.setFont(font(17,QFont.Bold,True))
-        p.drawText(QRectF(90,y,72,31),Qt.AlignRight|Qt.AlignVCenter,txt)
+        label=title+("暫停" if plan.paused else "已巡" if kind=="patrol" else "已訪")
+        p.drawText(QRectF(32,y,65,step),Qt.AlignLeft|Qt.AlignVCenter,label)
+        p.setPen(QColor(tone))
+        for size in range(16 if len(rows)==3 else 17,10,-1):
+            p.setFont(font(size,QFont.Bold,True))
+            if p.fontMetrics().horizontalAdvance(txt)<=75:
+                break
+        p.drawText(QRectF(87,y,76,step),Qt.AlignRight|Qt.AlignVCenter,txt)
     p.restore()
 
 
@@ -212,7 +235,7 @@ def compass(p, guide, factor, legibility):
     # Keep the target card visible when its egg comes inside the circle.
     angle=math.degrees(guide.angle)
     stars=guide.kind=="patrol"
-    accent=LILAC if stars else GOLD
+    accent=LILAC if stars else LAYER_TONES.get(guide.kind,GOLD)
     p.save()
     if not guide.on_mini:
         p.translate(145,123)
@@ -220,13 +243,13 @@ def compass(p, guide, factor, legibility):
         p.translate(89,0)
         p.scale(factor,factor)
         tip=path([(8,0),(-7,-7.5),(-4.4,0),(-7,7.5)],True)
-        p.setBrush(QColor(LILAC if stars else "#ffdf83"))
+        p.setBrush(QColor(accent))
         p.setPen(line("#172923",2.65))
         p.drawPath(tip)
         p.setPen(line("#fff5c6",.72))
         p.drawPath(tip)
         p.setPen(Qt.NoPen)
-        p.setBrush(QColor("#b179fd" if stars else "#ffaf35"))
+        p.setBrush(QColor(accent).darker(132) if guide.title else QColor("#b179fd" if stars else "#ffaf35"))
         p.drawPath(path([(6.8,0),(-3.9,0),(-6.2,6.6)],True))
         p.restore()
         p.save()
@@ -244,12 +267,18 @@ def compass(p, guide, factor, legibility):
     p.drawPath(path([(12,0),(-8.4,-8),(-4.5,0),(-8.4,8)],True))
     p.restore()
     p.setFont(font(12,QFont.Bold))
-    p.setPen(QColor("#bee4d5"))
-    p.drawText(QRectF(53,5,56,20),Qt.AlignVCenter|Qt.AlignLeft,"巡查" if stars else "下一站")
-    icon_egg(p,118,14.8,.55,guide.kind)
-    p.setFont(font(12,QFont.Bold,not stars))
-    p.setPen(QColor(accent))
-    p.drawText(QRectF(129,5,40,20),Qt.AlignVCenter|Qt.AlignLeft,guide.key)
+    if guide.title:
+        icon_egg(p,60,15,.88 if guide.portrait else .65,guide.kind,portrait=guide.portrait)
+        p.setPen(QColor(accent))
+        name=p.fontMetrics().elidedText(guide.label,Qt.ElideRight,94)
+        p.drawText(QRectF(72,5,95,20),Qt.AlignVCenter|Qt.AlignLeft,name)
+    else:
+        p.setPen(QColor("#bee4d5"))
+        p.drawText(QRectF(53,5,56,20),Qt.AlignVCenter|Qt.AlignLeft,"巡查" if stars else "下一站")
+        icon_egg(p,118,14.8,.55,guide.kind)
+        p.setFont(font(12,QFont.Bold,not stars))
+        p.setPen(QColor(accent))
+        p.drawText(QRectF(129,5,40,20),Qt.AlignVCenter|Qt.AlignLeft,guide.label)
     p.setPen(QColor(TEXT))
     p.setFont(font(15 if guide.metres>=1000 else 17,QFont.Bold,True))
     p.drawText(QRectF(53,24,72,27),Qt.AlignVCenter|Qt.AlignLeft,f"~{guide.metres} m")
@@ -295,17 +324,17 @@ def render(p, plan, width, height):
         p.setClipPath(circle,Qt.IntersectClip)
         patrol_lines(p,plan.patrol,plan.trail_color,.88)
         p.restore()
-    for item in sorted(plan.pins,key=lambda a:not a.checked):
+    for item in sorted(plan.pins,key=lambda a:(a.key==plan.focus,not a.checked)):
         target=item.key==plan.focus
         icon_egg(p,item.x,item.y,plan.icon*(.97 if big else .72 if target else .64),
-                 item.kind,item.checked,emphasis=target,subdued=True)
+                 item.kind,item.checked,emphasis=target,subdued=True,portrait=item.portrait)
     if plan.tally:
         progress_chip(p,plan)
     if plan.guide:
         compass(p,plan.guide,plan.arrow,plan.label_scale)
     if plan.front:
         navigation(p,plan.front,w,h,plan.label_scale)
-    if big and (plan.count or plan.star_count) and not plan.hidden:
+    if big and (plan.count or plan.daily_count or plan.star_count) and not plan.hidden:
         progress_chip(p,plan,True)
     elif big and plan.badge and not plan.hidden:
         p.save()
@@ -326,11 +355,12 @@ def render(p, plan, width, height):
         else:
             corner_transform(p,plan.label_scale)
         p.setFont(font(16 if big else 14,QFont.Bold))
-        tw=p.fontMetrics().horizontalAdvance(plan.toast)+(42 if big else 26)
+        message=p.fontMetrics().elidedText(plan.toast,Qt.ElideRight,590 if big else 316)
+        tw=p.fontMetrics().horizontalAdvance(message)+(42 if big else 26)
         msg=QRectF((w-tw)/2, h*.166, tw,42) if big else QRectF(273,165,tw,32)
         _chip(p,msg)
         p.setPen(QColor(TEXT))
-        p.drawText(msg,Qt.AlignCenter,plan.toast)
+        p.drawText(msg,Qt.AlignCenter,message)
     p.restore()
 
 
@@ -367,6 +397,12 @@ class Overlay(QWidget):
         self.reading=reading
         self.tick()
 
+    def clear_target(self):
+        self.reading=None
+        self.flash=""
+        self.flash_until=0.
+        self.dismiss()
+
     def dismiss(self):
         if self.isVisible():
             self.hide()
@@ -395,7 +431,7 @@ class Overlay(QWidget):
             width=end*plan.ui/plan.w
             height=max(239,86+116*plan.label_scale)*plan.ui/plan.h
             if plan.front:
-                width=max(width,.74+88*plan.label_scale*plan.ui/plan.w)
+                width=max(width,.74+112*plan.label_scale*plan.ui/plan.w)
                 height=max(height,.438+25*plan.ui/plan.h)
             box=(box[0],box[1],min(full_w,math.ceil(width*full_w)),
                  min(full_h,math.ceil(height*full_h)))

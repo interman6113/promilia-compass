@@ -84,6 +84,46 @@ def self_test():
         p=QPainter(image)
         render(p,layout(replace(r,mode=mode),book),1920,1080)
         p.end()
+    from layers import DAILY, INDEX
+    if INDEX.is_file():
+        from layer_picker import LayerPicker
+        picker=LayerPicker(book)
+        picker.load(n)
+        if not {"puzzle","chest","gather","kibo"} <= picker.parents.keys():
+            return 7
+        if not book.select_layers(book.catalog.groups["puzzle"]) or not book.pending(n):
+            return 8
+        spot=book.pending(n)[0]
+        player=(spot.x-45.,spot.y)
+        r=replace(r,pose=Pose(n,1.,145-player[0],123-player[1]),player=player)
+        plan=layout(r,book)
+        if (book.show_eggs or book.show_stars or plan.patrol or plan.star_count or
+                not plan.guide or not plan.guide.title or plan.guide.kind!="puzzle"):
+            return 9
+        p=QPainter(image)
+        render(p,plan,1920,1080)
+        p.end()
+        book.set("mode",book.settings["return_mode"])
+        if not book.show_stars or book.show_eggs or book.has_layers:
+            return 10
+        if DAILY in book.catalog.names:
+            book.set("mode","all")
+            plan=layout(r,book)
+            if not (plan.count and plan.daily_count and plan.star_count) or DAILY in picker.items:
+                return 11
+            p=QPainter(image)
+            render(p,plan,1920,1080)
+            p.end()
+        if book.catalog.traits:
+            from ink import portrait_pixmap
+            if not all(portrait_pixmap(book.catalog.portraits[key]) is not None
+                       for key in book.catalog.groups["kibo"]):
+                return 12
+            picker.parents["kibo"].setExpanded(True)
+            picker.filters.elements["water"].click()
+            picker.filters.jobs["澆水"].click()
+            if not any(not picker.items[key].isHidden() for key in book.catalog.groups["kibo"]):
+                return 13
     return 0
 
 

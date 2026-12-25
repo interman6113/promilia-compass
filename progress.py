@@ -1,6 +1,7 @@
 """Round state, undo and visit decisions. No game state or item detection."""
 from __future__ import annotations
 from copy import deepcopy
+from functools import cached_property
 import json
 import logging
 import math
@@ -10,13 +11,25 @@ from pathlib import Path
 from typing import Iterable
 
 from atlas import REGIONS, Reading, Spot, Target
+from layers import DAILY, ID, SHORT, catalog
 from patrol import Patrol, MIN_RADIUS, MAX_RADIUS
 
 DEFAULTS = dict(overlay=True, auto=True, mini=True, guide=True, toast=True, hide=False, colors=True,
                 radius=16, icons=100, follow=True, zone="east", front=True, arrows=155,
                 route_lines=True, edge=True, tally=True, near_limit=60,
-                mode="both", patrol_radius=MAX_RADIUS, update_check=True)
-MODES = {"both": "蛋＋星彩", "eggs": "只看蛋", "stars": "只看星彩"}
+                mode="both", patrol_radius=MAX_RADIUS, update_check=True, layers=[], return_mode="both")
+# Keep the original three saved names. The fourth, "points", always excludes
+# this whole set, even if previous choices survive in the preference file.
+PRIMARY = {
+    "eggs": frozenset(("eggs",)), "stars": frozenset(("stars",)),
+    "both": frozenset(("eggs","stars")), "daily": frozenset(("daily",)),
+    "egg_daily": frozenset(("eggs","daily")), "star_daily": frozenset(("stars","daily")),
+    "all": frozenset(("eggs","stars","daily")),
+}
+MODES = {"both":"蛋點和星彩", "eggs":"蛋點", "stars":"星彩", "daily":"每日寶箱",
+         "egg_daily":"蛋點和寶箱", "star_daily":"星彩和寶箱", "all":"三項"}
+MODE_FOR = {choices:name for name,choices in PRIMARY.items()}
+UNDO_LIMIT = 30  # Per region and per group (primary / other exploration).
 LOG = logging.getLogger("eggmap")
 
 
@@ -48,14 +61,42 @@ def clean_zone(n, obj):
         valid.add(k)
         state["extra"].append([k, float(x), float(y)])
         state["next"] = max(state["next"], int(k[1:])+1)
-    state["checked"] = sorted(set(obj.get("checked", [])) & valid)
+    state["checked"] = sorted({k for k in obj.get("checked", []) if isinstance(k, str)
+                               and (k in valid or ID.fullmatch(k))})
     return state
 
 
+def clean_history(n, entry, index):
+    if entry.get("undo_scope") != "points":
+        return clean_zone(n, entry)
+    # Keep only the point IDs changed by a visit or reset. A full snapshot
+    # for every automatic check would grow rapidly on dense gathering maps.
+    result = {"undo_scope": "points"}
+    for field in ("restore", "clear"):
+        result[field] = [k for k in entry.get(field, ()) if isinstance(k, str)
+                         and (ID.fullmatch(k) or k[:1] in ("A","B","P") and k[1:].isdigit())]
+    if "round" in entry:
+        result["round"] = max(1,int(entry["round"]))
+    if "swept" in entry and isinstance(entry["swept"],list):
+        result["swept"] = entry["swept"]
+        result["patrol_round"] = max(1,int(entry.get("patrol_round",1)))
+    # Older saves share the "points" scope for both groups. The quota is
+    # independent of undo visibility, which still follows the selected IDs.
+    if type(entry.get("other")) is bool:
+        result["other"] = entry["other"]
+    elif "round" not in result and "swept" not in result:
+        keys = result["clear"] + result["restore"]
+        result["other"] = bool(keys) and all(
+            (p := index.by_key[n].get(k)) is not None and p.layer != DAILY for k in keys)
+    return result
+
+
 class Book:
-    def __init__(self, root: Path | None = None):
+    def __init__(self, root: Path | None = None, index=None):
         self.root = root
-        self.settings = dict(DEFAULTS)
+        self.catalog = catalog() if index is None else index
+        self.settings = deepcopy(DEFAULTS)
+        self._selected = {}
         self.zones = {n: blank() for n in REGIONS}
         self.history = {n: [] for n in REGIONS}
         self.hold = {n: set() for n in REGIONS}
@@ -63,13 +104,19 @@ class Book:
         self.previous = None
         self.last_player = {}
         self.route = None
-        self.patrol = {n: Patrol(n) for n in REGIONS}
         self.dirty = False
         self.last_write = 0.
         self._load()
-        for n, path in self.patrol.items():
+
+    @cached_property
+    def patrol(self):
+        # Profiles that open straight into other exploration need no patrol
+        # geometry or coverage mask. Keep their saved intervals untouched.
+        paths = {n: Patrol(n) for n in REGIONS}
+        for n, path in paths.items():
             path.restore(self.zones[n]["swept"])
             self.zones[n]["swept"] = path.saved
+        return paths
 
     def _load(self):
         if self.root is None:
@@ -83,7 +130,8 @@ class Book:
                 if obj.get("format") != 1:
                     raise ValueError("unknown format")
                 zones = {n:clean_zone(n, obj["zones"][n]) for n in REGIONS}
-                history = {n:[clean_zone(n, x) for x in obj.get("history", {}).get(n, [])[-30:]]
+                history = {n:[clean_history(n, x, self.catalog)
+                              for x in obj.get("history", {}).get(n, [])[-2*UNDO_LIMIT:]]
                            for n in REGIONS}
                 for k, v in obj.get("settings", {}).items():
                     if k in DEFAULTS and type(v) is type(DEFAULTS[k]):
@@ -99,8 +147,7 @@ class Book:
                     radius = DEFAULTS["patrol_radius"]
                     self.dirty = True
                 self.settings["patrol_radius"] = min(MAX_RADIUS, max(MIN_RADIUS, radius))
-                if self.settings["mode"] not in MODES:
-                    self.settings["mode"] = "both"
+                self._migrate_selection()
                 if self.settings["zone"] not in REGIONS:
                     self.settings["zone"] = DEFAULTS["zone"]
                 self.zones, self.history = zones, history
@@ -148,47 +195,150 @@ class Book:
             return False
 
     def set(self, name, value):
-        if name == "mode" and value not in MODES:
+        if name == "mode":
+            if value in MODES:
+                self._activate(self._primary_mode(value), self.settings["layers"])
+            return
+        if name == "layers":
+            self.select_layers(value)
             return
         if name == "patrol_radius":
             value = min(MAX_RADIUS, max(MIN_RADIUS, int(value)))
         if name not in DEFAULTS or self.settings[name] == value:
             return
         self.settings[name] = value
-        if name in ("auto", "radius", "colors", "mode", "patrol_radius"):
+        if name in ("auto", "radius", "colors", "patrol_radius"):
             self.previous = None
-        if name == "mode":
+        if name == "colors":
             self.route = None
+        self.save()
+
+    def valid_layers(self, codes):
+        # Older profiles had one "all regional bosses" choice.
+        valid = {k for k in codes if isinstance(k,str) and k in self.catalog.names and k!=DAILY}
+        if "bs" in codes and "bs" not in self.catalog.names:
+            valid.update(self.catalog.groups.get("boss",()))
+        return sorted(valid)
+
+    def _primary_mode(self, mode):
+        choices = PRIMARY.get(mode,PRIMARY["both"])
+        if DAILY not in self.catalog.names:
+            choices = choices - {"daily"}
+        return MODE_FOR.get(choices,"both")
+
+    def _migrate_selection(self):
+        opts = self.settings
+        codes = opts["layers"]
+        opts["layers"] = self.valid_layers(codes)
+        opts["return_mode"] = self._primary_mode(opts["return_mode"])
+        if opts["mode"] == "points":
+            if DAILY in codes and DAILY in self.catalog.names:
+                if not opts["layers"]:
+                    opts["mode"] = "daily"
+                else:
+                    # Keep other selected classes active until the user exits.
+                    opts["return_mode"] = MODE_FOR[PRIMARY[opts["return_mode"]] | {"daily"}]
+            elif not opts["layers"]:
+                opts["mode"] = opts["return_mode"]
+        else:
+            opts["mode"] = self._primary_mode(opts["mode"])
+
+    def toggled_mode(self, key):
+        mode = self.settings["mode"]
+        if self.has_layers or key not in PRIMARY["all"]:
+            return mode
+        return self._primary_mode(MODE_FOR.get(PRIMARY[mode] ^ {key},mode))
+
+    def select_layers(self, codes):
+        """Other exploration is mutually exclusive with all primary switches."""
+        codes = self.valid_layers(codes)
+        if not codes:
+            return False
+        self._activate("points", codes)
+        return True
+
+    def _activate(self, mode, codes):
+        if (self.settings["mode"], self.settings["layers"]) == (mode, codes):
+            return
+        if not self.has_layers:
+            self.settings["return_mode"] = self.settings["mode"]
+        self.settings.update(mode=mode, layers=codes)
+        self.previous = None
+        self.route = None
+        self._selected.clear()
+        if self.show_stars:
             for path in self.patrol.values():
                 path.direction = None
         self.save()
 
     @property
     def show_eggs(self):
-        return self.settings["mode"] != "stars"
+        return "eggs" in PRIMARY.get(self.settings["mode"],())
 
     @property
     def show_stars(self):
-        return self.settings["mode"] != "eggs"
+        return "stars" in PRIMARY.get(self.settings["mode"],())
+
+    @property
+    def show_daily(self):
+        return "daily" in PRIMARY.get(self.settings["mode"],())
+
+    @property
+    def has_layers(self):
+        return self.settings["mode"] == "points"
+
+    @property
+    def show_points(self):
+        return self.show_eggs or self.show_daily or self.has_layers
+
+    @property
+    def uses_index(self):
+        return self.show_daily or self.has_layers
+
+    @property
+    def point_label(self):
+        if not self.has_layers:
+            return "寶箱" if self.show_daily and not self.show_eggs else "蛋點"
+        kinds = {self.catalog.kinds[code] for code in self.settings["layers"]}
+        return "探索" if len(kinds)>1 else SHORT[next(iter(kinds))]
+
+    def label_for(self, n, key):
+        spot = self.catalog.by_key[n].get(key)
+        return spot.label if spot else key
 
     def guiding_stars(self, n):
-        return self.show_stars and (not self.show_eggs or not self.pending(n))
+        return self.show_stars and (not self.show_points or not self.pending(n))
 
     def star_aim(self, n, player):
         if self.guiding_stars(n):
             return self.patrol[n].aim(player, self.settings["patrol_radius"])
         return None
 
-    def spots(self, n, all_types=False):
+    def egg_spots(self, n, all_types=False):
         points = REGIONS[n].base
         if not all_types and not self.settings["colors"]:
             points = [p for p in points if not p.special]
         return points + [Spot(k,x,y,"custom") for k,x,y in self.zones[n]["extra"]]
 
+    def spots(self, n, all_types=False):
+        if not self.has_layers:
+            if self.show_daily:
+                eggs = self.egg_spots(n,all_types) if self.show_eggs else []
+                return eggs + self.catalog.daily(n)
+            return self.egg_spots(n, all_types)
+        if n not in self._selected:
+            self._selected[n] = self.catalog.selected(n, self.settings["layers"])
+        return self._selected[n]
+
     def count(self, n):
         points = self.spots(n)
-        marks = self.zones[n]["checked"]
+        marks = set(self.zones[n]["checked"])
         return sum(p.key in marks for p in points), len(points)
+
+    def daily_count(self,n):
+        marks=set(self.zones[n]["checked"])
+        points=self.catalog.daily(n)
+        return sum(p.key in marks for p in points),len(points)
 
     def pending(self,n):
         seen=set(self.zones[n]["checked"])
@@ -200,33 +350,60 @@ class Book:
             return None
         n=reading.zone
         x,y=reading.player
-        options=self.pending(n) if self.show_eggs else []
+        options=self.pending(n) if self.show_points else []
         if options:
             p=self.route.target if self.route and self.route.zone==n else None
             if p not in options:
                 p=min(options,key=lambda a:(a.x-x)**2+(a.y-y)**2)
-        else:
+        elif self.show_stars:
             p=self.star_aim(n, reading.player)
             if p is None:
                 return None
+        else:
+            return None
         dist=math.hypot(p.x-x,p.y-y)
         angle=math.atan2(p.y-y,p.x-x)
         return Target(p.key,p.kind,round(angle,3),round(dist/REGIONS[n].units),
-                      reading.mode=="mini" and dist*reading.pose.scale <= 160*reading.hud)
+                        reading.mode=="mini" and dist*reading.pose.scale <= 160*reading.hud, p.title, p.portrait)
+
+    def _remember(self, n, entry):
+        # Visiting a dense gathering layer must not evict egg/patrol undo.
+        items = self.history[n]
+        other = entry.get("other", False)
+        items.append(entry)
+        matching = [i for i, item in enumerate(items) if item.get("other", False) == other]
+        if len(matching) > UNDO_LIMIT:
+            items.pop(matching[0])
 
     def _before(self, n, scope="eggs"):
-        entry = deepcopy(self.zones[n])
+        entry = {k:deepcopy(v) for k,v in self.zones[n].items() if k!="checked"}
+        entry["checked"] = [k for k in self.zones[n]["checked"] if not k.startswith("w:")]
         entry["undo_scope"] = scope
         if scope == "eggs":
             entry["swept"] = []
-        self.history[n] = (self.history[n] + [entry])[-30:]
+        self._remember(n, entry)
+
+    def _point_change(self, n, clear=(), restore=(), reset=False):
+        if not clear and not restore and not (reset and (self.show_eggs or self.show_stars)):
+            return
+        entry = dict(undo_scope="points", other=self.has_layers,
+                     clear=sorted(clear), restore=sorted(restore))
+        if reset and self.show_eggs:
+            entry["round"] = self.zones[n]["round"]
+        if reset and self.show_stars:
+            entry.update(swept=deepcopy(self.patrol[n].saved),
+                         patrol_round=self.zones[n]["patrol_round"])
+        self._remember(n, entry)
 
     def _check(self, n, keys: Iterable[str]):
         keys = set(keys)
         old = set(self.zones[n]["checked"])
         if keys <= old:
             return False
-        self._before(n)
+        if self.uses_index:
+            self._point_change(n, clear=keys-old)
+        else:
+            self._before(n)
         self.zones[n]["checked"] = sorted(keys|old)
         self.hold[n].difference_update(keys)
         self.save()
@@ -238,17 +415,22 @@ class Book:
             return None
         if key not in marks:
             return self._check(n, [key])
-        self._before(n)
+        if self.uses_index:
+            self._point_change(n, restore=[key])
+        else:
+            self._before(n)
         marks.remove(key)
         self.hold[n].add(key)
         self.save()
         return False
 
     def add(self, n, xy):
+        if not self.show_eggs:
+            return ""
         zone = REGIONS[n]
         if not zone.contains(xy) or not all(math.isfinite(q) for q in xy):
             return ""
-        if any(zone.metres(p.xy,xy)<3 for p in self.spots(n,True)):
+        if any(zone.metres(p.xy,xy)<3 for p in self.egg_spots(n,True)):
             return ""
         self._before(n)
         state = self.zones[n]
@@ -259,6 +441,8 @@ class Book:
         return k
 
     def remove(self, n, key):
+        if not self.show_eggs:
+            return
         state = self.zones[n]
         extra = [p for p in state["extra"] if p[0] != key]
         if len(extra) == len(state["extra"]):
@@ -271,8 +455,10 @@ class Book:
         self.save()
 
     def edit_patrol(self, n, index, value):
+        if not self.show_stars:
+            return False
         path = self.patrol[n]
-        if not self.show_stars or not 0 <= index < len(path.mask):
+        if not 0 <= index < len(path.mask):
             return False
         if not path.edit(index, self.settings["patrol_radius"], value, self.last_player.get(n)):
             return False
@@ -284,12 +470,24 @@ class Book:
         return True
 
     def reset(self, n):
-        self._before(n, self.settings["mode"])
         state = self.zones[n]
+        if self.uses_index:
+            visible = {p.key for p in self.spots(n,True)}
+            marks = set(state["checked"])
+            self._point_change(n, restore=marks & visible, reset=True)
+            state["checked"] = sorted(marks - visible)
+            self.hold[n].difference_update(visible)
+        else:
+            self._before(n, self.settings["mode"])
+            if self.show_eggs:
+                state["checked"] = [k for k in state["checked"] if k.startswith("w:")]
+                self.hold[n] = {k for k in self.hold[n] if k.startswith("w:")}
         if self.show_eggs:
-            state["checked"] = []
             state["round"] += 1
-            self.hold[n] = self._near_current(n)
+        if self.show_points:
+            # A new hunt can start on the same spawn. Only a round reset
+            # allows this; manual corrections still wait for the player to leave.
+            self.hold[n].update(self._near_current(n, exclude_kinds=("kibo", "boss")))
         if self.show_stars:
             self.patrol[n].restore([], self.last_player.get(n))
             state["swept"] = []
@@ -297,32 +495,83 @@ class Book:
         self.previous = None
         self.save()
 
-    def _near_current(self, n):
+    def _near_current(self, n, *, exclude_kinds=()):
         loc = self.last_player.get(n)
-        return set() if not loc else {p.key for p in self.spots(n,True)
-                                       if REGIONS[n].metres(p.xy,loc)<=self.settings["radius"]+3}
+        if not loc:
+            return set()
+        return {p.key for p in self.spots(n,True) if p.kind not in exclude_kinds
+                and REGIONS[n].metres(p.xy,loc)<=self.settings["radius"]+3}
 
-    def undo(self, n):
-        mode = self.settings["mode"]
+    def _undo_index(self, n):
         items = self.history[n]
+        visible = None
         for i in range(len(items)-1, -1, -1):
             scope = items[i].get("undo_scope", "eggs")
-            if mode == "both" or scope in (mode, "both"):
-                break
-        else:
+            if scope == "points":
+                if ((self.show_stars and "swept" in items[i]) or
+                        (self.show_eggs and "round" in items[i])):
+                    return i
+                if not self.show_points:
+                    continue
+                if visible is None:
+                    visible = {p.key for p in self.spots(n, True)}
+                if any(k in visible for k in items[i]["clear"] + items[i]["restore"]):
+                    return i
+            elif ((self.show_stars and scope in ("stars","both")) or
+                  (self.show_eggs and scope in ("eggs","both"))):
+                return i
+        return None
+
+    def can_undo(self, n):
+        return self._undo_index(n) is not None
+
+    def _undo_points(self, n, index):
+        state = self.zones[n]
+        entry = self.history[n][index]
+        visible = {p.key for p in self.spots(n,True)} if self.show_points else set()
+        clear = visible.intersection(entry["clear"])
+        restore = visible.intersection(entry["restore"])
+        state["checked"] = sorted((set(state["checked"]) - clear) | restore)
+        self.hold[n].difference_update(restore)
+        self.hold[n].update(self._near_current(n) & clear)
+        for key in ("clear","restore"):
+            entry[key] = [k for k in entry[key] if k not in visible]
+        if self.show_eggs and "round" in entry:
+            state["round"] = entry.pop("round")
+        if self.show_stars and "swept" in entry:
+            self.patrol[n].restore(entry.pop("swept"),self.last_player.get(n))
+            state["swept"] = self.patrol[n].saved
+            state["patrol_round"] = entry.pop("patrol_round")
+        if not entry["clear"] and not entry["restore"] and "round" not in entry and "swept" not in entry:
+            self.history[n].pop(index)
+
+    def undo(self, n):
+        items = self.history[n]
+        i = self._undo_index(n)
+        if i is None:
             return False
         entry = items[i]
-        if scope == "both" and mode != "both":
-            entry["undo_scope"] = "stars" if mode == "eggs" else "eggs"
+        scope = entry.get("undo_scope", "eggs")
+        if scope == "points":
+            self._undo_points(n, i)
+            self.previous = None
+            self.save()
+            return True
+        if scope == "both" and not (self.show_eggs and self.show_stars):
+            entry["undo_scope"] = "stars" if self.show_eggs else "eggs"
         else:
             items.pop(i)
         state = self.zones[n]
         if self.show_eggs and scope != "stars":
             old = set(state["checked"])
-            for k in ("checked", "next", "round", "extra"):
+            for k in ("next", "round", "extra"):
                 state[k] = deepcopy(entry[k])
+            state["checked"] = sorted({k for k in old if k.startswith("w:")} |
+                                      {k for k in entry["checked"] if not k.startswith("w:")})
             current = set(state["checked"])
-            self.hold[n] = ((old-current) | self._near_current(n)) - current
+            self.hold[n] = ({k for k in self.hold[n] if k.startswith("w:")} |
+                            {k for k in ((old-current) | self._near_current(n))-current
+                             if not k.startswith("w:")})
         if self.show_stars and scope != "eggs":
             self.patrol[n].restore(entry["swept"], self.last_player.get(n), entry.get("after_edit"))
             state["swept"] = self.patrol[n].saved
@@ -356,14 +605,17 @@ class Book:
                 self.zones[n]["swept"] = path.saved
                 self.dirty = True
                 self.flush()
-        if not self.show_eggs:
+        if not self.show_points:
             return []
         radius = self.settings["radius"]
-        checked = self.zones[n]["checked"]
+        checked = set(self.zones[n]["checked"])
         visited = []
         released = False
         for spot in self.spots(n):
             if spot.key in checked:
+                continue
+            if spot.key not in self.hold[n] and (abs(spot.x-p[0])>(radius+dist)*zone.units or
+                                                  abs(spot.y-p[1])>(radius+dist)*zone.units):
                 continue
             here = zone.metres(p,spot.xy)
             before = zone.metres(prev.player,spot.xy)
