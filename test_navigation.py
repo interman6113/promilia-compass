@@ -95,6 +95,30 @@ class Indicators(unittest.TestCase):
         self.points=self.book.pending(self.n)
         self.book.route=Route(self.n,self.origin,tuple(self.points),"estimate")
 
+    def test_startup_alignment_instructions_follow_the_visible_map(self):
+        book=Book()
+        lost=replace(self.r,mode="mini_lost",pose=None,player=None)
+        for width in (1280,1920,3840):
+            frame=replace(lost,size=(width,width*9//16),hud=width/3840)
+            plan=layout(frame,book)
+            self.assertIn("按 M 開啟大地圖",plan.toast)
+            self.assertFalse(plan.pins or plan.guide or plan.front)
+            self.assertIn("縮放",layout(replace(frame,mode="map_lost"),book).toast)
+        big=replace(self.r,mode="map")
+        self.assertIn("角色箭頭",layout(replace(big,player=None),book).toast)
+        self.assertEqual(layout(lost,book,"刷新確認").toast,"刷新確認")
+        self.assertIsNone(layout(replace(lost,mode="other"),book))
+        book.set("overlay",False)
+        self.assertIsNone(layout(lost,book))
+        book.set("overlay",True)
+        book.set_running(False)
+        self.assertIsNone(layout(lost,book))
+        book.set_running(True)
+        book.ingest(big)
+        self.assertFalse(layout(big,book).toast)
+        self.assertFalse(layout(replace(big,player=None),book).toast)
+        self.assertIsNone(layout(lost,book))
+
     def test_guide_uses_itinerary_in_both_places(self):
         plan=layout(self.r,self.book)
         self.assertEqual(self.points[0].key,plan.front.destination.key)

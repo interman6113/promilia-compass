@@ -2,33 +2,39 @@
 from __future__ import annotations
 
 from ctypes import wintypes as wt
+from dataclasses import replace
 import logging
 import math
 import os
 import time
 
-from PyQt5.QtCore import Qt, pyqtSignal, QObject, QTimer, QPointF, QSize, QRectF
+from PyQt5.QtCore import Qt, pyqtSignal, QObject, QTimer, QPointF, QSize, QRectF, QCoreApplication
 from PyQt5.QtGui import QPainter, QColor, QIcon, QKeySequence
 from PyQt5.QtWidgets import (QWidget, QMainWindow, QVBoxLayout, QHBoxLayout, QLabel,
     QPushButton, QSlider, QFrame, QSizePolicy, QStackedWidget, QButtonGroup,
-    QShortcut, QScrollArea, QProgressBar, QAbstractButton)
+    QShortcut, QScrollArea, QProgressBar, QAbstractButton, QDialog, QApplication)
 
+import startup
 from atlas import REGIONS, Reading, VERSION
 from ink import app_mark, tool_icon, line
 from ui_theme import STYLE, BASE, TEXT, MUTED, ACCENT
 from layer_picker import LayerPicker
 from layers import DAILY
 from canvas import MapView
-from progress import Book, MODES, PRIMARY
+from progress import Book, DEFAULTS, MODES, PRIMARY
 from patrol import MIN_RADIUS, MAX_RADIUS
-from desktop import (GameFeed, user, data_folder, cursor_on_map, is_visible_game,
+from desktop import (GameFeed, user, data_folder, is_visible_game,
                      game_window, dark_chrome)
-from overlay import Overlay, layout as overlay_layout
-from route import Planner
+from overlay import Overlay, alignment_hint
+from route import Planner, Route
 from update_ui import UpdateUI
 
 LOG=logging.getLogger("eggmap")
 PRIMARY_BUTTONS=(("eggs","蛋點"), ("stars","星彩"), ("daily","每日寶箱"))
+CONFIRM_O = 120
+CONFIRM_F10 = 110
+SHOW_PANEL = 111
+HOTKEYS = (6,8,9)
 
 
 def row(spacing=8):
@@ -68,6 +74,52 @@ def btn(caption,func,style="",hint="",icon="",color=TEXT):
     else:
         q.setMinimumHeight(36)
     return q
+
+
+class StartupDialog(QDialog):
+    """First launch only. Escape, Enter and closing never opt into elevation."""
+    def __init__(self,current):
+        super().__init__(None,Qt.Dialog|Qt.WindowTitleHint|Qt.WindowCloseButtonHint)
+        self.setWindowTitle("星原尋蛋 · 啟動權限")
+        self.setStyleSheet(STYLE)
+        self.setFixedWidth(448)
+        body=QVBoxLayout(self)
+        body.setContentsMargins(24,22,24,22)
+        body.setSpacing(12)
+        body.addWidget(label("選擇啟動權限","heading"))
+        body.addWidget(label("遊戲以系統管理員身分執行時，\n若星原尋蛋使用一般權限，O 鍵等快捷鍵可能失效。",wrap=True))
+        body.addWidget(label("一般權限可改按 Ctrl + F10 手動打勾。","section",True))
+        body.addWidget(rule())
+        body.addWidget(label("選擇系統管理員後，每次啟動都會向 Windows 要求授權。\n請先確認程式來源可信。","hint",True))
+        text="本次已是系統管理員，選擇將從下次啟動生效。" if current else "程式會記住這次選擇。"
+        body.addWidget(label(text+"可隨時到「設定與快捷鍵」更改。","hint",True))
+        body.addSpacing(3)
+        buttons=row(10)
+        self.regular=btn("使用一般權限",self.reject,"primary")
+        self.regular.setDefault(True)
+        self.regular.setFocus()
+        self.admin=btn("以系統管理員身分啟動",self.accept)
+        self.admin.setAutoDefault(False)
+        buttons.addWidget(self.regular,1)
+        buttons.addWidget(self.admin,1)
+        body.addLayout(buttons)
+        dark_chrome(int(self.winId()))
+
+    @classmethod
+    def choose(cls,current):
+        return cls(current).exec_()==QDialog.Accepted
+
+
+class ParameterSlider(QSlider):
+    """Leave the wheel to the settings page, even after clicking the handle."""
+    def __init__(self,scroll):
+        super().__init__(Qt.Horizontal)
+        self._viewport=scroll.viewport()
+        self.setFocusPolicy(Qt.StrongFocus)
+
+    def wheelEvent(self,event):
+        QCoreApplication.sendEvent(self._viewport,event)
+        event.accept()
 
 
 class Switch(QAbstractButton):
@@ -121,8 +173,20 @@ class Window(QMainWindow):
         self.arm_until=0.
         self.arm_zone=None
         self.keys_bound=False
+        self.panel_key_hwnd=0
+        self.panel_key_bound=False
         self.shortcuts=set()
-        self.key_error=""
+        self.failed_keys=[]
+        self.o_target=None
+        self.o_down=False
+        self.o_attempted=False
+        self.f10_attempted=False
+        self.elevated=startup.elevated()
+        self.restarting=False
+        self.o_timer=QTimer(self)
+        self.o_timer.setTimerType(Qt.PreciseTimer)
+        self.o_timer.setInterval(15)
+        self.o_timer.timeout.connect(self.poll_confirm)
         self.closing=False
         self.pending_update=None
         self.setWindowTitle("星原尋蛋")
@@ -146,6 +210,7 @@ class Window(QMainWindow):
         self.picker=LayerPicker(self.book)
         self.picker.applied.connect(self.apply_layers)
         self.picker.dismissed.connect(self.back)
+        self.picker.resetDone.connect(self.layer_reset)
         self.stack.addWidget(self.picker)
         self.sync_buttons()
         self.refresh_view()
@@ -153,17 +218,21 @@ class Window(QMainWindow):
         self.ticker=QTimer(self)
         self.ticker.timeout.connect(self.heartbeat)
         self.ticker.start(240)
-        for seq, callback in [("Ctrl+Z",self.undo),("Ctrl+F11",self.switch_front),
-                              ("Ctrl+F6",self.switch_guide),("Ctrl+F7",self.undo),
-                              ("Ctrl+F8",self.switch_overlay),("Ctrl+F10",self.arm_reset),
+        for seq, callback in [("Ctrl+Z",self.undo),("Ctrl+F9",self.switch_front),
+                              ("Ctrl+F6",self.run_switch.toggle),
+                              ("Ctrl+F8",self.arm_reset),
                               ("Esc",self.back),("Ctrl+,",self.settings)]:
             shortcut=QShortcut(QKeySequence(seq),self)
+            shortcut.setAutoRepeat(False)
             shortcut.activated.connect(callback)
         if live:
             dark_chrome(int(self.winId()))
+            self.bind_panel_key()
+            self.layer.timer.timeout.connect(self.sync_confirm_key)
             self.channel=Channel()
             self.channel.sample.connect(self.accept,Qt.QueuedConnection)
             self.feed=GameFeed(self.channel.sample.emit)
+            self.feed.pairs=self.opt("pairs") and self.opt("overlay")
             self.feed.start()
             self.updates.start()
 
@@ -210,9 +279,9 @@ class Window(QMainWindow):
         self.status.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Preferred)
         head.addWidget(self.dot)
         head.addWidget(self.status,1)
-        self.auto=Switch("自動記錄",self.opt("auto"),self.toggle_auto)
-        self.auto.setToolTip("只記錄目前開啟的種類。走過或飛過都會打勾、塗色。")
-        head.addWidget(self.auto)
+        self.run_switch=Switch("啟用",self.book.running,self.toggle_running)
+        self.run_switch.setToolTip("Ctrl + F6　暫停或繼續定位、導航與記錄")
+        head.addWidget(self.run_switch)
         head.addSpacing(2)
         head.addWidget(btn("",self.settings,"icon","設定與快捷鍵","gear"))
         v.addLayout(head)
@@ -226,10 +295,6 @@ class Window(QMainWindow):
             self.group.addButton(b)
             self.buttons[n]=b
             tabs.addWidget(b,1)
-        tabs.addSpacing(5)
-        self.follow=Switch("跟隨",self.opt("follow"),self.follow_change)
-        self.follow.setToolTip("自動切換至遊戲所在的區域")
-        tabs.addWidget(self.follow)
         v.addLayout(tabs)
         v.addLayout(self.mode_bar())
         self.canvas=MapView(self.book)
@@ -287,10 +352,10 @@ class Window(QMainWindow):
         v.addWidget(self.survey)
         v.addSpacing(2)
         actions=row(10)
-        self.undo_btn=btn(" 復原",self.undo,"","復原最近的勾選、補點、手動塗色或刷新   Ctrl + F7","undo")
+        self.undo_btn=btn(" 復原",self.undo,"","復原最近的可重複項目、補點或塗色，保留一次性進度   Ctrl + Z","undo")
         self.undo_btn.setMinimumHeight(41)
         actions.addWidget(self.undo_btn,1)
-        self.reset_btn=btn(" 刷新本區",self.reset,"reset","只刷新本區開啟的種類，保留自訂蛋點，可復原","reset")
+        self.reset_btn=btn(" 刷新本區",self.reset,"reset","只刷新本區已選的可重複項目，保留自訂蛋點，可復原","reset")
         self.reset_btn.setMinimumHeight(41)
         actions.addWidget(self.reset_btn,2)
         v.addLayout(actions)
@@ -331,6 +396,28 @@ class Window(QMainWindow):
             t.addWidget(s)
             self.switches[key]=s
             v.addLayout(t)
+        permission=row(8)
+        permission.addWidget(label("啟動權限","section"))
+        permission.addStretch()
+        current={True:"系統管理員",False:"一般權限",None:"無法確認"}[self.elevated]
+        self.current_permission=label("本次使用　"+current,"hint")
+        permission.addWidget(self.current_permission)
+        v.addLayout(permission)
+        admin=row(8)
+        title="每次以系統管理員身分啟動"
+        admin.addWidget(label(title),1)
+        self.admin_switch=Switch("",startup.preference(self.book.root) is True,self.set_admin)
+        self.admin_switch.setAccessibleName(title)
+        self.admin_switch.setEnabled(startup.packaged())
+        admin.addWidget(self.admin_switch)
+        v.addLayout(admin)
+        v.addWidget(label("遊戲權限較高時，O 鍵可能失效。\n使用一般權限時，可改按 Ctrl + F10 手動打勾。","hint",True))
+        self.admin_note=label("","hint",True)
+        v.addWidget(self.admin_note)
+        self.restart_btn=btn("立即以系統管理員身分重開",self.restart_admin)
+        v.addWidget(self.restart_btn)
+        self.show_admin_setting()
+        v.addWidget(rule())
         version=row(8)
         version.addWidget(label("Promilia Compass","section"))
         version.addStretch()
@@ -340,12 +427,19 @@ class Window(QMainWindow):
         switch("update_check","啟動時和每 6 小時自動檢查更新")
         v.addWidget(label("只向 GitHub 查詢正式版本與簽章。按「安裝更新並重開」才會下載程式，驗證後自動保留進度並重新啟動。","hint",True))
         v.addWidget(rule())
+        v.addWidget(label("特殊輔助","section"))
+        switch("pairs","奇波好夥伴　·　連連看參考線")
+        v.addWidget(label("進入棋盤時自動顯示最多三組連線，點選相同編號的兩張牌即可。消除後會重新計算。請開啟「顯示遊戲內圖層」。","hint",True))
+        v.addWidget(rule())
         v.addWidget(label("顯示與記錄","section"))
         v.addLayout(self.mode_bar())
         v.addWidget(label("蛋點、星彩、每日寶箱可自由勾選。蛋點與每日寶箱順路混排，沿途同步記錄已開啟的星彩，點位全跑完才導星彩。其他探索期間，用「調整分類」修改目標，按左側的「切回」恢復原本的組合。","hint",True))
         v.addWidget(label("每日寶箱是候選位置。只想重跑寶箱時，先只開每日寶箱，再按刷新。程式不會在跨日時自動清除進度。","hint",True))
         v.addWidget(label("縮小地圖時，過近的圖示會合併顯示，優先保留下一站。放大可查看細節。切換圖層時，原有的進度會保留。","hint",True))
-        v.addWidget(label("黃線或橘線是未巡路段。紫圈是角色的星彩搜尋範圍，預設半徑 100 m。圈內每一段路線都會變紫，面板上可按右鍵修正。刷新只清除本區開啟的種類。","hint",True))
+        if self.book.catalog.groups.get("kibo"):
+            switch("kibo_route","依奇波分布規劃星彩路線")
+            v.addWidget(label("依 100 m 搜尋範圍巡查已知位置。關閉可切回原圖路線，兩者分開保存進度。若路線已塗滿，仍有位置沒掃到，箭頭會提示「補巡外側」。","hint",True))
+        v.addWidget(label("黃線或橘線是未巡路段。紫圈內的路段會變紫，預設塗色半徑 100 m。百分比按已巡長度計算。面板上可按右鍵修正。","hint",True))
         v.addWidget(rule())
         display=row(8)
         display.addWidget(label("遊戲畫面","section"))
@@ -364,7 +458,8 @@ class Window(QMainWindow):
         switch("toast","經過點位、切換目標或巡完時提示")
         switch("colors","包含原圖上的彩色蛋點")
         v.addSpacing(3)
-        for name,text,lo,hi in [("radius","點位打勾半徑",5,40),("patrol_radius","星彩塗色半徑",MIN_RADIUS,MAX_RADIUS),
+        self.sliders={}
+        for name,text,lo,hi in [("radius","自動打勾半徑",5,40),("patrol_radius","星彩塗色半徑",MIN_RADIUS,MAX_RADIUS),
                                 ("icons","遊戲圖示大小",65,150),
                                 ("arrows","小地圖箭頭大小",100,210),
                                 ("near_limit","正面隱藏距離",0,150)]:
@@ -372,7 +467,8 @@ class Window(QMainWindow):
             a=label(text)
             a.setMinimumWidth(108)
             t.addWidget(a)
-            slider=QSlider(Qt.Horizontal)
+            slider=ParameterSlider(scroll)
+            self.sliders[name]=slider
             slider.setRange(lo,hi)
             slider.setValue(self.opt(name))
             slider.setAccessibleName(text)
@@ -392,17 +488,28 @@ class Window(QMainWindow):
             slider.sliderReleased.connect(lambda k=name,s=slider:self.set_option(k,s.value()))
             t.addWidget(lab)
             v.addLayout(t)
+        defaults=row()
+        defaults.addStretch()
+        self.defaults_btn=btn("回到預設值",self.restore_parameters,
+                              hint="只還原上方五個滑桿，保留所有開關與進度")
+        defaults.addWidget(self.defaults_btn)
+        v.addLayout(defaults)
+        v.addWidget(label("蛋點、每日寶箱、採集物、奇波出沒和地區首領經過就會自動打勾。星彩沿途自動塗色。","hint",True))
+        v.addWidget(label("遊戲在前景時，沒選的分類也會沿途記錄。小地圖帳篷出現綠勾，重疊的挑戰和獎勵寶箱會一起記錄。","hint",True))
+        v.addWidget(label("靠近烏咪或元素解謎，持續看清地面且沒有白色臉孔就會記錄。若角色擋住圖示，稍微移開再看。","hint",True))
+        v.addWidget(label("其他一次性探索需手動確認。鎖定後在 1,000 m 內按提示鍵，或點面板上的點位。要重置請在「其他探索」展開分類，逐項重置。","hint",True))
         v.addWidget(label("接近點位時，正面指引會提前 20 m 淡出，左上角照常顯示。隱藏距離與打勾半徑可分開調整。","hint",True))
-        v.addWidget(label("依平面距離記錄，高空飛過也算。已訪只表示曾經過，無法確認開箱、解謎、採集或奇波是否出現。","hint",True))
+        v.addWidget(label("可重複項目依平面距離記錄，高空飛過也算。帳篷綠勾只代表畫面顯示已完成，無法確認獎勵是否領取。","hint",True))
         v.addSpacing(4)
         v.addWidget(rule())
-        v.addWidget(label("遊戲在前景時","section"))
-        for key,desc in [("Ctrl + F6","顯示或隱藏左上角的下一站指引"),
-                         ("Ctrl + F7","復原勾選、補點、手動塗色或刷新"),
-                         ("Ctrl + F8","顯示或隱藏圖層，記錄繼續"),
-                         ("Ctrl + F9","切換附近點位，僅看星彩時修正附近路段"),
-                         ("Ctrl + F10 × 2","三秒內按兩次，刷新本區開啟的種類"),
-                         ("Ctrl + F11","顯示或隱藏角色前方的視角導航")]:
+        v.addWidget(label("快捷鍵","section"))
+        v.addWidget(label("Ctrl + F11 在程式執行中都能用，其餘快捷鍵請在遊戲中使用。","hint",True))
+        for key,desc in [("Ctrl + F6","暫停或繼續定位、導航與記錄"),
+                         ("Ctrl + F8 × 2","三秒內按兩次，只刷新已選的可重複項目"),
+                         ("Ctrl + F9","顯示或隱藏角色前方的視角導航"),
+                         ("O","確認鎖定的一次性探索（1,000 m 內）"),
+                         ("Ctrl + F10","一般權限下手動勾選同一站"),
+                         ("Ctrl + F11","將星原尋蛋叫回前景，保留目前頁面")]:
             item=row(6)
             k=label(key,"keys")
             k.setFixedWidth(112)
@@ -415,15 +522,58 @@ class Window(QMainWindow):
         v.addSpacing(5)
         v.addWidget(rule())
         v.addWidget(label("使用提示","section"))
-        v.addWidget(label("白框是大地圖視野，藍點是角色，金圈是下一站。金線指向下一站，綠線串起後續點位。左鍵切換勾選，右鍵新增或移除自訂蛋點。","hint",True))
+        v.addWidget(label("白框是大地圖視野，藍點是角色，金圈是下一站。金線指向下一站，綠線串起後續點位。左鍵可修正可重複項目的勾選，右鍵可新增或移除自訂蛋點。","hint",True))
         v.addWidget(label("分類座標參考藍色星原攻略 Wiki 的公開地圖。程式使用本機點位索引，不連動網站的收藏進度。","hint",True))
-        v.addWidget(label("導航依小地圖白色扇形估算鏡頭轉向，無法辨識高低差或障礙物。方向不明時隱藏正面指引。定位不穩時暫停記錄，可打開大地圖讓角色箭頭回到畫面內。","hint",True))
+        v.addWidget(label("導航依小地圖白色扇形估算鏡頭轉向，無法辨識高低差或障礙物。方向不明時隱藏正面指引。定位不穩時暫停記錄，請按 M 開啟大地圖，讓橘色角色箭頭回到畫面內。","hint",True))
         v.addWidget(label("只擷取 AzurPromilia 遊戲視窗。進度存在本機，平時不儲存畫面。","hint",True))
         if self.book.root:
             v.addWidget(btn("開啟進度資料夾",self.open_dir))
         v.addStretch()
         main.addWidget(btn("回到地圖",self.back))
         self.stack.addWidget(w)
+
+    def show_admin_setting(self,message=""):
+        enabled=self.admin_switch.isChecked()
+        if not startup.packaged():
+            hint="啟動權限開關僅適用於打包的 EXE。"
+        elif enabled:
+            hint="啟動時會請 Windows 授權。取消後，本次使用一般權限。"
+        elif self.elevated:
+            hint="下次從一般捷徑啟動時，程式不會再要求管理員權限。本次權限不變。"
+        else:
+            hint="開啟後會從下次啟動生效，也可以立即重開。"
+        self.admin_note.setText(message or hint)
+        self.restart_btn.setVisible(startup.packaged() and enabled and self.elevated is False)
+
+    def set_admin(self,enabled):
+        if not startup.packaged() or not startup.remember(self.book.root,enabled):
+            self.admin_switch.blockSignals(True)
+            self.admin_switch.setChecked(not enabled)
+            self.admin_switch.blockSignals(False)
+            self.show_admin_setting(startup.NOT_SAVED)
+            return
+        self.show_admin_setting()
+
+    def restart_admin(self):
+        if (self.closing or self.restarting or not self.admin_switch.isChecked()
+                or self.elevated is not False or not startup.packaged()):
+            return
+        if self.updates.busy=="download" or self.pending_update:
+            self.show_admin_setting("請先完成或取消更新，再重開程式。")
+            return
+        if not self.book.save():
+            self.show_admin_setting("進度尚未儲存，已取消重開。")
+            return
+        self.restarting=True
+        self.clear_confirm()
+        try:
+            message=startup.restart_as_admin(self)
+            if message:
+                self.show_admin_setting(message+"下次啟動仍會要求授權。")
+            else:
+                self.close()
+        finally:
+            self.restarting=False
 
     def open_dir(self):
         try:
@@ -488,6 +638,14 @@ class Window(QMainWindow):
         self.picker.load(self.zone)
         self.stack.setCurrentWidget(self.picker)
 
+    def layer_reset(self,n,code):
+        self.arm_until=0.
+        if self.book.has_layers and code in self.opt("layers"):
+            self.planner.clear()
+            self.clear_confirm()
+        self.refresh_view()
+        self.note(f"{REGIONS[n].name}　·　{self.book.catalog.names[code]}已重置")
+
     def apply_layers(self,codes):
         before=self.opt("mode"),self.opt("layers")
         if self.book.select_layers(codes):
@@ -496,7 +654,7 @@ class Window(QMainWindow):
                 self.change_targets()
             self.back()
             self.refresh_view()
-            self.note("只記錄所選分類　·　蛋點、星彩和每日寶箱已暫停" if self.opt("auto") else "已套用探索分類　·　自動記錄已暫停")
+            self.note("只記錄所選分類　·　蛋點、星彩和每日寶箱已暫停")
 
     def change_targets(self):
         # A frame captured before the switch may still be in the vision worker
@@ -504,6 +662,7 @@ class Window(QMainWindow):
         self.mode_since=time.monotonic()
         self.planner.clear()
         if self.live:
+            self.clear_confirm()
             if self.current and self.current.pose:
                 self.current=None
             self.layer.clear_target()
@@ -512,8 +671,23 @@ class Window(QMainWindow):
     def show_zoom(self,value):
         self.zoomlabel.setText(f"{round(100*value)}%")
 
+    def restore_parameters(self):
+        self.book.restore_parameters()
+        for name,slider in self.sliders.items():
+            slider.setValue(DEFAULTS[name])
+        self.refresh_view()
+        self.note("已還原五項參數")
+
     def set_option(self,k,v):
+        if self.opt(k)==v:
+            return
         self.book.set(k,v)
+        if k=="kibo_route" and self.book.show_stars:
+            self.arm_until=0.
+            self.mode_since=time.monotonic()
+            self.canvas.set_layers()
+        if k in ("pairs","overlay") and self.feed:
+            self.feed.pairs=self.opt("pairs") and self.opt("overlay")
         if k=="update_check":
             if v and self.live:
                 self.updates.auto_check()
@@ -540,21 +714,23 @@ class Window(QMainWindow):
                    "eggs":"只看蛋點　·　星彩進度保留",
                    "stars":"只看星彩　·　點位進度保留"}[self.opt("mode")])
 
-    def toggle_auto(self,v):
-        self.set_option("auto",v)
-        self.note("經過時自動記錄" if v else "自動記錄已暫停，可手動修正")
-
-    def follow_change(self,v):
-        self.set_option("follow",v)
-        if v and self.current and self.current.zone:
-            self.change_zone(self.current.zone)
-        elif not v:
-            self.note("已固定顯示本區，背景記錄照常")
+    def toggle_running(self,enabled):
+        self.arm_until=0.
+        self.mode_since=time.monotonic()
+        self.book.set_running(enabled)
+        self.planner.clear()
+        self.current=None
+        self.canvas.view=None
+        self.clear_confirm()
+        self.layer.clear_target()
+        if self.feed:
+            self.feed.set_running(enabled)
+        self.refresh_view()
+        self.note("已繼續導航" if enabled else "導航已暫停　·　Ctrl + F6 繼續")
 
     def choose(self,n):
-        if self.current and self.current.zone and n!=self.current.zone:
-            self.follow.setChecked(False)
         self.change_zone(n)
+        self.update_status()
 
     def change_zone(self,n):
         if n!=self.zone:
@@ -582,7 +758,10 @@ class Window(QMainWindow):
         n=n or self.zone
         mark=self.book.toggle(n,k)
         self.refresh_view()
-        if mark is not None:
+        if self.book.one_time(n,k):
+            note="已完成並鎖定" if mark else "已鎖定，請到「調整分類」重置"
+            self.note(f"{self.book.label_for(n,k)}　{note}",2.,game)
+        elif mark is not None:
             note=f"{self.book.label_for(n,k)}　"+("已訪" if mark else "已取消勾選")
             if mark and self.book.guiding_stars(n) and not self.book.patrol[n].done:
                 note="本區點位已跑完　·　開始導星彩"
@@ -606,16 +785,26 @@ class Window(QMainWindow):
     def reset(self,n=None,game=False):
         n=n or self.zone
         self.arm_until=0.
+        if not self.book.resettable:
+            if not game:
+                self.open_layers()
+                self.picker.show_progress()
+            return
+        self.mode_since=time.monotonic()
         self.book.reset(n)
         self.refresh_view()
         self.note(f"{REGIONS[n].name}　·　{self.reset_name()}已刷新",2.4,game)
 
     def reset_name(self):
         if self.book.has_layers:
-            return "所選圖層"
+            return "可重複項目"
         return MODES[self.opt("mode")]
 
     def arm_reset(self,game=False):
+        if not self.book.resettable:
+            self.arm_until=0.
+            self.note("一次性探索請到「調整分類」逐項重置",2.,game)
+            return
         n=self.current.zone if game and self.current else self.zone
         if not n:
             return
@@ -625,7 +814,7 @@ class Window(QMainWindow):
         else:
             self.arm_zone=n
             self.arm_until=now+3.
-            self.note(f"再按一次 Ctrl + F10 刷新本區{self.reset_name()}",3.,game)
+            self.note(f"再按一次 Ctrl + F8 刷新本區{self.reset_name()}",3.,game)
 
     def undo(self,n=None,game=False):
         n=n or self.zone
@@ -636,13 +825,20 @@ class Window(QMainWindow):
 
     def switch_overlay(self):
         self.switches["overlay"].setChecked(not self.opt("overlay"))
-        self.note("地圖圖層已開啟" if self.opt("overlay") else "圖層已隱藏　·　Ctrl + F8 顯示",1.8,True)
+        self.note("地圖圖層已開啟" if self.opt("overlay") else "圖層已隱藏　·　可在設定中顯示",1.8,True)
 
-    def switch_guide(self):
-        self.switches["guide"].setChecked(not self.opt("guide"))
-        if self.opt("guide") and not self.opt("overlay"):
-            self.switches["overlay"].setChecked(True)
-        self.note("左上角指引已開啟" if self.opt("guide") else "已隱藏左上角指引",1.5,True)
+    def confirm_station(self):
+        r=self.current
+        if not self.o_target or self.confirm_target()!=self.o_target:
+            return
+        spot=self.book.confirm_manual(r)
+        if not spot:
+            return
+        self.arm_until=0.
+        self.clear_confirm()
+        self.refresh_view()
+        count,total=self.book.count(r.zone)
+        self.note(f"{spot.label}　已鎖定　{count} / {total}",1.6,True)
 
     def switch_front(self):
         self.switches["front"].setChecked(not self.opt("front"))
@@ -650,56 +846,20 @@ class Window(QMainWindow):
             self.switches["overlay"].setChecked(True)
         self.note("視角導航已開啟" if self.opt("front") else "已隱藏視角導航",1.5,True)
 
-    def mark_from_game(self):
-        r=self.current
-        if not r or not r.pose or time.monotonic()-r.stamp>.7:
-            return
-        if not self.book.show_points:
-            if r.mode=="map":
-                pos=cursor_on_map(r)
-                xy=r.pose.world(*pos) if pos else None
-                limit=32*r.hud/(r.pose.scale*REGIONS[r.zone].units)
-            else:
-                xy=r.player
-                limit=self.opt("patrol_radius")+4
-            if xy:
-                trail=self.book.patrol[r.zone]
-                index,d=trail.nearest(xy)
-                if d<=limit:
-                    self.edit_patrol(index,not trail.mask[index],r.zone,True)
-                else:
-                    self.note("附近沒有星彩路線",1.6,True)
-            return
-        pts=self.book.spots(r.zone)
-        if r.mode=="map":
-            cursor=cursor_on_map(r)
-            if not cursor:
-                return
-            # When dense points are collapsed, Ctrl+F9 should select the
-            # actual symbol under the cursor, never a hidden neighbour.
-            if self.book.uses_index and self.opt("overlay"):
-                plan=overlay_layout(r,self.book)
-                drawn={p.key for p in plan.pins} if plan else set()
-                pts=[p for p in pts if p.key in drawn]
-            dist=lambda p:math.dist(r.pose.screen(*p.xy),cursor)
-            limit=r.hud*48*self.opt("icons")/100.
-        elif r.mode=="mini" and r.player:
-            dist=lambda p:REGIONS[r.zone].metres(r.player,p.xy)
-            limit=max(26,self.opt("radius")+3)
-        else:
-            return
-        best=min(pts,key=dist) if pts else None
-        if best and dist(best)<=limit:
-            self.pick(best.key,r.zone,True)
-        else:
-            self.note("沒有足夠接近的點位",1.6,True)
-
     def sync_route(self):
         r=self.current
         n=r.zone if r and r.zone else self.zone
         origin=self.book.last_player.get(n)
-        pending=self.book.pending(n) if self.book.show_points else []
-        route=self.planner.update(n,origin,pending,self.opt("edge"))
+        pending=self.book.pending(n) if self.book.running and self.book.show_points else []
+        locked=self.book.locked if self.book.lock_zone==n else None
+        if not self.book.running:
+            route=None
+        elif locked and locked in pending:
+            # Optimize only the tail. The arrow, path, and O all use one stop.
+            tail=self.planner.update(n,locked.xy,[s for s in pending if s!=locked],self.opt("edge"))
+            route=Route(n,origin,(locked,)+tail.stops,tail.status if tail.stops else "shortest",tail.extra)
+        else:
+            route=self.planner.update(n,origin,pending,self.opt("edge"))
         if route is not self.book.route:
             self.book.route=route
             self.canvas.update()
@@ -710,16 +870,19 @@ class Window(QMainWindow):
             label="、".join(titles[:2])+("等" if len(titles)>2 else "")
             tip="、".join(titles)
         elif stars:
-            label=f"星彩第 {self.book.zones[self.zone]['patrol_round']} 輪"
+            label=f"星彩第 {self.book.star_data(self.zone)['patrol_round']} 輪"
         elif self.book.show_daily:
             label="蛋點、每日寶箱" if self.book.show_eggs else "每日寶箱"
             tip="每日刷新寶箱（候選位置）"
         else:
             label=f"蛋點第 {self.book.zones[self.zone]['round']} 輪"
-        if stars:
+        if not self.book.running:
+            label+="　·　已暫停"
+        elif stars:
             trail=self.book.patrol[self.zone]
-            label+="　·　已巡完" if trail.done else "　·　沿線巡查"
-            tip="優先接回附近未巡路段的端點，再沿線前進"
+            label+="　·　"+("已巡完" if trail.done else "補巡外側" if trail.touchup else "沿線巡查")
+            tip=("路線已塗滿，繼續跟箭頭飛，讓外側位置進入 100 m 搜尋範圍。" if trail.touchup
+                 else "從附近的未巡路段接入，沿線巡查")
         elif route and route.zone==self.zone:
             distance=route.metres(origin)
             remain=f"{distance/1000:.2f} km" if distance>=1000 else f"{round(distance)} m"
@@ -743,8 +906,13 @@ class Window(QMainWindow):
         trail=self.book.patrol[self.zone]
         self.swept.setText(f"星彩已巡 {trail.label}")
         d=trail.remaining
-        self.unswept.setText("已巡完" if trail.done else (f"剩 {d/1000:.2f} km" if d>=1000 else f"剩 {math.ceil(d)} m"))
-        self.star_row.setToolTip(f"星彩第 {self.book.zones[self.zone]['patrol_round']} 輪　·　已巡約 {trail.total-d:.0f} / {trail.total:.0f} m　·　半徑 {self.opt('patrol_radius')} m　·　右鍵修正")
+        remaining=f"剩 {d/1000:.2f} km" if d>=1000 else f"剩 {math.ceil(d)} m"
+        self.unswept.setText("已巡完" if trail.done else "補巡外側" if trail.touchup else remaining)
+        source="奇波分布" if trail.plan_id else "原圖路線"
+        tip=f"{source}　第 {self.book.star_data(self.zone)['patrol_round']} 輪　·　已巡約 {trail.total-d:.0f} / {trail.total:.0f} m　·　塗色半徑 {self.opt('patrol_radius')} m　·　右鍵修正"
+        if not trail.plan_id and self.opt("kibo_route") and self.book.catalog.groups.get("kibo"):
+            tip+="\n分布資料與路線不符，已改用原圖路線。"
+        self.star_row.setToolTip(tip)
         self.survey.setValue(trail.tenths)
         self.canvas.update()
 
@@ -757,7 +925,8 @@ class Window(QMainWindow):
         self.star_row.setVisible(self.book.show_stars)
         self.survey.setVisible(self.book.show_stars)
         if self.book.show_stars:
-            self.legend.setText(f'巡查半徑 {self.opt("patrol_radius")} m')
+            source="奇波分布" if self.book.patrol[n].plan_id else "原圖路線"
+            self.legend.setText(f'{source} · {self.opt("patrol_radius")} m')
             self.legend.setToolTip(("黃線" if n=="west" else "橘線")+"是未巡的路段，紫線是已巡的路段")
             self.refresh_patrol()
         checked,total=self.book.count(n)
@@ -773,15 +942,18 @@ class Window(QMainWindow):
         self.progress.setValue(checked)
         self.sync_route()
         self.undo_btn.setEnabled(self.book.can_undo(n))
-        self.reset_btn.setText(" 刷新本區"+self.reset_name())
+        self.reset_btn.setText(" 刷新本區"+self.reset_name() if self.book.resettable else " 管理一次性進度")
+        self.reset_btn.setToolTip("只刷新本區已選的可重複項目，可復原" if self.book.resettable
+                                  else "前往分類，展開細項後可重置本區進度")
         self.reset_btn.setAccessibleName(self.reset_btn.text())
         self.canvas.update()
         self.layer.tick()
+        self.sync_confirm_key()
 
     def update_status(self):
         now=time.monotonic()
         r=self.current
-        if r and r.pose and min(r.size)>0:
+        if r and (r.pose or r.board) and min(r.size)>0:
             width,height=r.size
             relative=r.hud/min(width/3840.,height/2160.)
             info=f"{width} × {height}　·　介面約 {relative:.0%}"
@@ -797,10 +969,11 @@ class Window(QMainWindow):
                 "waiting":("等待遊戲啟動",MUTED), "hidden":("遊戲已最小化",MUTED),
                 "other":("等待地圖畫面",MUTED), "error":("擷取暫停",MUTED),
                 "map_lost":("大地圖定位中",MUTED), "mini_lost":("小地圖定位中",MUTED),
+                "pairs":("奇波好夥伴",ACCENT),
                 "map":("大地圖已對齊",ACCENT), "mini":("小地圖已定位",ACCENT)
             }.get(r.mode,("正在連線",MUTED))
-        if r and r.pose and not self.opt("auto"):
-            title,tone="自動記錄已暫停",MUTED
+        if not self.book.running:
+            title,tone="已暫停",MUTED
         if self.status.text()!=title:
             self.status.setText(title)
             self.dot.setStyleSheet(f"color:{tone};font-size:14px;")
@@ -808,16 +981,22 @@ class Window(QMainWindow):
             hint=self.book.warning
         elif self.msg_time>now:
             hint=self.msg
+        elif not self.book.running:
+            hint="按 Ctrl + F6 繼續導航"
         elif r and r.message:
             hint=r.message
-        elif not self.opt("overlay"):
-            hint="圖層已關閉　·　Ctrl + F8 開啟"
+        elif r and r.board:
+            hint=r.board.status if self.opt("pairs") and self.opt("overlay") else "連連看提示已關閉"
+        elif (not self.book.last_player or (r and r.mode in ("map_lost","mini_lost"))) and (tip:=alignment_hint(r)):
+            hint=tip
         elif r and r.zone and r.zone!=self.zone:
-            hint="遊戲目前在"+REGIONS[r.zone].name+"　·　開啟跟隨可切換"
+            hint=f"預覽中　·　回到遊戲後自動顯示{REGIONS[r.zone].name}"
+        elif prompt:=self.book.manual_prompt(r):
+            hint=prompt
+        elif not self.opt("overlay"):
+            hint="圖層已關閉　·　可在設定中開啟"
         elif r and r.mode=="map" and not r.player:
             hint="沒有看到角色箭頭　·　拖曳地圖不會記錄"
-        elif r and r.mode in ("map_lost","mini_lost"):
-            hint="定位不穩時暫停記錄　·　可打開大地圖重新定位"
         elif r and r.mode=="waiting":
             hint="啟動 AzurPromilia 後會自動連線"
         elif r and r.mode=="mini" and r.player and self.zone==r.zone:
@@ -825,40 +1004,65 @@ class Window(QMainWindow):
             if not target:
                 hint=("本區沒有符合的點位　·　請調整圖層"
                       if not self.book.show_stars and not self.book.count(r.zone)[1]
-                      else "本區已跑完　·　可刷新開始下一輪")
+                      else "本區已跑完　·　可刷新開始下一輪" if self.book.resettable
+                      else "本區已選項目都已完成")
             else:
-                hint=f"下一站 {target.label}　·　{target.direction}方約 {target.metres} m"
+                station="已鎖定" if self.book.lock_zone==r.zone else "下一站"
+                hint=f"{station} {target.label}　·　{target.direction}方約 {target.metres} m"
                 if self.opt("front") and target.metres<=self.opt("near_limit"):
                     hint+="　·　近距離看小地圖"
                 elif self.opt("front") and r.heading is None:
                     hint+="　·　等待視角"
         else:
-            hint=("滑鼠停留查看名稱　·　點一下切換已訪" if self.book.uses_index else
+            hint=("一次性探索　·　點一下完成並鎖定" if self.book.has_manual else
+                  "滑鼠停留查看名稱　·　點一下切換已訪" if self.book.uses_index else
                   "右鍵修正星彩路段　·　滾輪縮放" if self.book.show_stars else "點一下打勾　·　右鍵補點　·　滾輪縮放")
         if self.hint.text()!=hint:
             self.hint.setText(hint)
             self.hint.setToolTip(hint)
 
     def accept(self,r):
-        if self.closing:
+        if self.closing or self.restarting or not self.book.running:
             return
-        if self.live and r.pose and (r.stamp < self.mode_since or time.monotonic()-r.stamp > .76):
+        if self.live and (r.pose or r.board) and (r.stamp < self.mode_since or time.monotonic()-r.stamp > .76):
             return
+        if self.live and r.icons and (not r.hwnd or user.GetForegroundWindow()!=r.hwnd
+                                     or game_window()!=r.hwnd or time.monotonic()-r.stamp>.45):
+            r=replace(r,icons=())
+        # Allow browsing the other tab while the panel has focus. A first fix,
+        # a zone change or returning to the game always restores the active map.
+        previous_zone=self.current.zone if self.current else None
         self.current=r
-        if self.opt("follow") and r.zone:
+        if r.zone and r.zone!=self.zone and (r.zone!=previous_zone or not self.isActiveWindow()):
             self.change_zone(r.zone)
         trail=self.book.patrol.get(r.zone) if self.book.show_stars else None
         old=trail.revision if trail else None
         ids=self.book.ingest(r)
         painted=trail and old!=trail.revision
-        if ids:
+        if r.board:
+            # Never turn puzzle frames into a segment between two map positions.
+            self.arm_until=0.
+        elif ids:
             self.refresh_view()
             count,total=self.book.count(r.zone)
-            what=self.book.label_for(r.zone,ids[0]) if len(ids)==1 else f"{len(ids)} 個點位"
-            note=what+f"　已訪　{count} / {total}"
-            if count==total and self.book.show_stars:
-                note="本區點位和星彩已跑完" if trail.done else "本區點位已跑完　·　開始導星彩"
-            self.note(note,2.0,self.opt("toast") and self.opt("overlay"))
+            icons={key for key in ids if self.book.one_time(r.zone,key)}
+            selected=set(self.opt("layers")) if self.book.has_layers else set()
+            active=[key for key in ids if key not in icons or self.book.catalog.by_key[r.zone][key].layer in selected]
+            if icons and len(ids)==1:
+                label=self.book.label_for(r.zone,ids[0])
+                checked=any(m.key==ids[0] and m.state=="checked" for m in r.icons)
+                note=label+("　綠勾已確認" if checked else "　圖示消失已確認")
+            elif icons:
+                note=f"沿途自動記錄 {len(ids)} 個點位"
+            else:
+                what=self.book.label_for(r.zone,ids[0]) if len(ids)==1 else f"{len(ids)} 個點位"
+                note=what+"　已訪"
+            if active:
+                note+=f"　{count} / {total}"
+                if count==total and self.book.show_stars:
+                    note="本區點位和星彩已跑完" if trail.done else "本區點位已跑完　·　開始導星彩"
+            # A gathering toast must not hide the key for a locked puzzle.
+            self.note(note,2.0,self.opt("toast") and self.opt("overlay") and not self.book.confirmable(r))
         else:
             if painted and self.zone==r.zone:
                 self.refresh_patrol()
@@ -867,6 +1071,7 @@ class Window(QMainWindow):
             self.sync_route()
         self.canvas.accept(r)
         if self.live:
+            self.sync_confirm_key()
             self.layer.accept(r)
         self.update_status()
 
@@ -878,6 +1083,7 @@ class Window(QMainWindow):
         if not self.live:
             self.update_status()
             return
+        self.bind_panel_key()
         r=self.current
         if r and r.mode not in ("waiting","hidden","error") and time.monotonic()-r.stamp>1.35:
             self.accept(Reading("other",time.monotonic(),message="等待遊戲更新畫面"))
@@ -885,42 +1091,164 @@ class Window(QMainWindow):
         active=bool(game and game==user.GetForegroundWindow() and is_visible_game(game))
         if active!=self.keys_bound:
             self.bind_keys(active)
+        self.sync_confirm_key()
         self.update_status()
+
+    def show_key_errors(self):
+        errors=self.failed_keys.copy()
+        if self.panel_key_hwnd and not self.panel_key_bound:
+            errors.append("Ctrl+F11")
+        self.keynote.setVisible(bool(errors))
+        self.keynote.setText("快捷鍵無法使用　"+"、".join(errors) if errors else "")
+
+    def bind_panel_key(self):
+        # This binding belongs to the panel, independent of game focus and tracking.
+        if not self.live or self.closing or self.restarting:
+            return
+        hwnd=int(self.winId())
+        if self.panel_key_hwnd==hwnd:
+            return
+        if self.panel_key_bound:
+            user.UnregisterHotKey(self.panel_key_hwnd,SHOW_PANEL)
+        self.panel_key_hwnd=hwnd
+        self.panel_key_bound=bool(user.RegisterHotKey(hwnd,SHOW_PANEL,0x4002,0x7A))
+        self.show_key_errors()
+        if not self.panel_key_bound:
+            self.note("Ctrl + F11 無法使用，請從工作列叫出星原尋蛋",5)
+
+    def bring_to_front(self):
+        if self.keys_bound:
+            self.bind_keys(False)
+        else:
+            self.clear_confirm()
+        # Startup deliberately avoids taking focus. Explicit recall should focus
+        # the current dialog if present, without resetting the page or geometry.
+        dialog=QApplication.activeModalWidget()
+        for window in (self,dialog):
+            if window is None:
+                continue
+            quiet=window.testAttribute(Qt.WA_ShowWithoutActivating)
+            window.setAttribute(Qt.WA_ShowWithoutActivating,False)
+            if window.isMinimized():
+                window.setWindowState(window.windowState() & ~Qt.WindowMinimized)
+            window.show()
+            window.raise_()
+            window.setAttribute(Qt.WA_ShowWithoutActivating,quiet)
+        target=dialog or self
+        target.activateWindow()
+        user.SetForegroundWindow(int(target.winId()))
+
+    def clear_confirm(self):
+        self.o_timer.stop()
+        self.o_target=None
+        self.o_attempted=False
+        self.f10_attempted=False
+        self.book.confirm_key="O"
+        for key in (CONFIRM_O,CONFIRM_F10):
+            if key in self.shortcuts:
+                user.UnregisterHotKey(int(self.winId()),key)
+                self.shortcuts.discard(key)
+
+    def confirm_target(self):
+        r=self.current
+        if (self.closing or self.restarting or not self.live or not r or not r.hwnd or
+                time.monotonic()-r.stamp>.7):
+            return None
+        spot=self.book.confirmable(r)
+        if spot and user.GetForegroundWindow()==r.hwnd==game_window():
+            return r.hwnd,r.zone,spot.key
+        return None
+
+    def sync_confirm_key(self):
+        target=self.confirm_target()
+        if target!=self.o_target:
+            self.clear_confirm()
+            if target:
+                self.o_target=target
+                # A press begun before focus, a new lock, or a new fix must
+                # be released before this station accepts its own press.
+                self.o_down=bool(user.GetAsyncKeyState(ord("O")) & 0x8000)
+                self.o_timer.start()
+        if not target:
+            return
+        # Keep Ctrl+F10 free on automatic stops, outside the game and until a key
+        # held during the previous station has been released.
+        if (self.elevated is not True and not self.f10_attempted
+                and not user.GetAsyncKeyState(0x79) & 0x8000):
+            self.f10_attempted=True
+            if user.RegisterHotKey(int(self.winId()),CONFIRM_F10,0x4002,0x79):
+                self.shortcuts.add(CONFIRM_F10)
+                self.book.confirm_key="Ctrl + F10"
+                if "Ctrl+F10" in self.failed_keys:
+                    self.failed_keys.remove("Ctrl+F10")
+                    self.show_key_errors()
+            elif "Ctrl+F10" not in self.failed_keys:
+                self.failed_keys.append("Ctrl+F10")
+                self.show_key_errors()
+                self.note("Ctrl + F10 無法使用，請按 O 或點面板上的點位",4,True)
+        if self.o_down:
+            self.o_down=bool(user.GetAsyncKeyState(ord("O")) & 0x8000)
+        if not self.o_down and not self.o_attempted:
+            # WM_HOTKEY catches even a tap shorter than one timer tick.
+            self.o_attempted=True
+            if user.RegisterHotKey(int(self.winId()),CONFIRM_O,0x4000,ord("O")):
+                self.shortcuts.add(CONFIRM_O)
+
+    def poll_confirm(self):
+        # While a game station is armed, also accept the physical down edge
+        # if WM_HOTKEY is missing (e.g. Shift held while travelling).
+        if not self.o_target or self.confirm_target()!=self.o_target:
+            self.clear_confirm()
+            return
+        down=bool(user.GetAsyncKeyState(ord("O")) & 0x8000)
+        if self.o_down==down:
+            return
+        self.o_down=down
+        if not down:
+            self.sync_confirm_key()
+        elif not any(user.GetAsyncKeyState(vk) & 0x8000 for vk in (0x11,0x12,0x5B,0x5C)):
+            self.confirm_station()
 
     def bind_keys(self,bind):
         self.keys_bound=bind
         hw=int(self.winId())
         if bind:
-            failed=[]
-            for num in range(6,12):
+            self.failed_keys=[]
+            for num in HOTKEYS:
                 if user.RegisterHotKey(hw,100+num,0x4002,0x6f+num):
                     self.shortcuts.add(100+num)
                 else:
-                    failed.append("Ctrl+F"+str(num))
-            self.keynote.setVisible(bool(failed))
-            self.keynote.setText("快捷鍵已被其他程式使用　"+"、".join(failed))
+                    self.failed_keys.append("Ctrl+F"+str(num))
+            self.show_key_errors()
         else:
+            self.clear_confirm()
             for key in self.shortcuts:
                 user.UnregisterHotKey(hw,key)
             self.shortcuts.clear()
+            self.failed_keys=[]
+            self.show_key_errors()
 
     def nativeEvent(self,eventType,message):
         msg=wt.MSG.from_address(int(message))
+        if msg.message==0x0312 and msg.wParam==SHOW_PANEL and self.panel_key_bound:
+            if not self.closing and not self.restarting:
+                self.bring_to_front()
+            return True,0
         if msg.message==0x0312 and hasattr(self,"shortcuts") and msg.wParam in self.shortcuts:
-            if user.GetForegroundWindow()==game_window() and self.current:
-                n=self.current.zone
-                if msg.wParam==111:
-                    self.switch_front()
-                elif msg.wParam==106:
-                    self.switch_guide()
-                elif msg.wParam==108:
-                    self.switch_overlay()
-                elif msg.wParam==107 and n:
-                    self.undo(n,True)
+            if self.restarting:
+                return True,0
+            game=game_window()
+            if game and user.GetForegroundWindow()==game:
+                if msg.wParam==106:
+                    self.run_switch.toggle()
                 elif msg.wParam==109:
-                    self.mark_from_game()
-                elif msg.wParam==110 and n:
+                    self.switch_front()
+                elif not self.book.running or not self.current:
+                    return True,0
+                elif msg.wParam==108 and self.current.zone:
                     self.arm_reset(True)
+                elif msg.wParam in (CONFIRM_O,CONFIRM_F10) and self.current.hwnd==game:
+                    self.confirm_station()
             return True,0
         return super().nativeEvent(eventType,message)
 
@@ -937,10 +1265,15 @@ class Window(QMainWindow):
         if self.closing:
             return
         self.closing=True
+        if self.panel_key_bound:
+            user.UnregisterHotKey(self.panel_key_hwnd,SHOW_PANEL)
+            self.panel_key_bound=False
+        self.panel_key_hwnd=0
         self.updates.timer.stop()
         self.updates.cancel.set()
         self.ticker.stop()
         self.layer.timer.stop()
+        self.clear_confirm()
         if self.keys_bound:
             self.bind_keys(False)
         if self.feed:
@@ -950,5 +1283,5 @@ class Window(QMainWindow):
         self.layer.close()
         if self.feed and self.feed.is_alive():
             self.feed.join(2.0)
-        if not self.pending_update:
+        if not self.pending_update and not self.restarting:
             self.book.save()

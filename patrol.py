@@ -7,11 +7,12 @@ import math
 import numpy as np
 
 from atlas import ASSETS, REGIONS, Spot
+from kibo_patrol import Contacts, SCAN_RADIUS, in_range
 
 TRACES = json.loads((ASSETS / "patrol.json").read_text("utf-8"))
 STEP = 4.0  # Max sample length in approximate game metres. Keep stable for saved intervals.
 MIN_RADIUS = 10
-MAX_RADIUS = 100
+MAX_RADIUS = SCAN_RADIUS
 
 
 def intervals(bits):
@@ -21,13 +22,17 @@ def intervals(bits):
 
 
 class Patrol:
-    def __init__(self, zone):
+    def __init__(self, zone, plan=None):
         self.zone = zone
         self.units = REGIONS[zone].units
-        trace = TRACES[zone]
-        scale = np.array(trace["view"][:2])
-        origin = np.array(trace["view"][2:])
-        self.nodes = (np.array(trace["nodes"]) - origin) / scale
+        self.plan_id = plan.key if plan else ""
+        if plan:
+            self.nodes = plan.nodes
+        else:
+            trace = TRACES[zone]
+            scale = np.array(trace["view"][:2])
+            origin = np.array(trace["view"][2:])
+            self.nodes = (np.array(trace["nodes"]) - origin) / scale
         lengths = np.linalg.norm(np.diff(self.nodes, axis=0), axis=1) / self.units
         counts = np.maximum(1, np.ceil(lengths / STEP).astype(int))
         self.corners = np.cumsum(np.r_[0, counts])
@@ -38,6 +43,7 @@ class Patrol:
         self.distance = np.cumsum(np.r_[0., np.repeat(lengths / counts, counts)])
         self.total = float(self.distance[-1])
         self.mask = np.zeros(len(self.centres), dtype=bool)
+        self.contacts = Contacts(plan, self.centres) if plan else None
         self.revision = 0
         self.paused_at = None
         self.restore([])
@@ -51,7 +57,13 @@ class Patrol:
                     bits[part[0]:part[1]] = True
         return bits
 
-    def restore(self, saved, player=None, after_edit=None):
+    def snapshot(self):
+        data = {"swept": self.saved}
+        if self.contacts:
+            data["scanned"] = self.contacts.encode()
+        return data
+
+    def restore(self, saved, player=None, after_edit=None, scanned="", after_scan=None):
         """Undo a local edit without losing unrelated new coverage since the edit."""
         previous = self._decode(saved)
         if after_edit is not None:
@@ -59,6 +71,13 @@ class Patrol:
             self.mask[changed] = previous[changed]
         else:
             self.mask[:] = previous
+        if self.contacts:
+            old = self.contacts.decode(scanned)
+            if after_scan is not None:
+                changed = old ^ self.contacts.decode(after_scan)
+                self.contacts.seen[changed] = old[changed]
+            else:
+                self.contacts.seen[:] = old
         self.paused_at = player
         self.direction = None
         self._refresh()
@@ -68,8 +87,9 @@ class Patrol:
         self.saved = intervals(self.mask)
         self.gaps = intervals(~self.mask)
         self.remaining = float(sum(self.distance[j] - self.distance[i] for i,j in self.gaps))
-        self.done = not self.gaps
-        self.tenths = 1000 if self.done else max(0, min(999, int(1000 * (1 - self.remaining/self.total))))
+        self.touchup = not self.gaps and self.contacts is not None and not self.contacts.seen.all()
+        self.done = not self.gaps and not self.touchup
+        self.tenths = 1000 if not self.gaps else max(0, min(999, int(1000 * (1 - self.remaining/self.total))))
         self.percent = self.tenths // 10
         self.label = f"{self.tenths/10:g}%" if self.tenths or not self.saved else "<0.1%"
         # Preserve every bend but omit intermediate collinear samples for drawing.
@@ -89,18 +109,15 @@ class Patrol:
             start = end
         if self.done:
             return False
-        dx, dy = end[0] - start[0], end[1] - start[1]
-        x = self.centres[:, 0] - start[0]
-        y = self.centres[:, 1] - start[1]
-        denom = dx*dx + dy*dy
-        if denom > .01:
-            t = np.clip((x*dx + y*dy)/denom, 0., 1.)
-            x -= t*dx
-            y -= t*dy
-        # Inclusive boundary, allowing for round-off after the map transform.
-        # Test every sample so a nearby return leg is painted in the same frame.
-        hits = (x*x + y*y <= (radius*self.units + 1.e-8)**2) & ~self.mask
-        if not hits.any():
+        # Test every leg. A flight can scan an outside position even when
+        # the nearby portion of the line has already been painted.
+        hits = in_range(self.centres, start, end, radius*self.units) & ~self.mask
+        scanned = False
+        if self.contacts:
+            near = in_range(self.contacts.points, start, end, SCAN_RADIUS*self.units)
+            scanned = (near & ~self.contacts.seen).any()
+            self.contacts.seen |= near
+        if not hits.any() and not scanned:
             return False
         self.mask |= hits
         self._refresh()
@@ -116,10 +133,16 @@ class Patrol:
     def edit(self, i, radius, value, player=None):
         """Override only the selected stretch, without crossing to a parallel trail."""
         mid = (self.distance[1:] + self.distance[:-1]) * .5
-        portion = np.abs(mid - mid[i]) <= radius
+        distance = np.abs(mid - mid[i])
+        if self.contacts:
+            # The first and last samples are adjacent on a closed loop.
+            distance = np.minimum(distance, self.total - distance)
+        portion = distance <= radius
         if np.all(self.mask[portion] == value):
             return False
         self.mask[portion] = value
+        if self.contacts:
+            self.contacts.seen[portion[self.contacts.foot]] = value
         if not value and player and math.dist(player, self.centres[i]) < self.units*(2*radius+4):
             self.paused_at = player
         self.direction = None
@@ -134,6 +157,14 @@ class Patrol:
         """
         if self.done or player is None:
             return None
+        if self.contacts:
+            xy = self.contacts.aim(self, player, radius)
+            if self.paused_at is not None and math.dist(xy, self.paused_at) < 7*self.units:
+                # A manual reset suppresses paint until the player has moved.
+                idx, sign = self.direction
+                xy = self.centres[(idx + sign*4) % len(self.centres)]
+            return Spot("星彩", float(xy[0]), float(xy[1]), "patrol",
+                        "補巡外側" if self.touchup else "")
         choices = []
         for i, j in self.gaps:
             for entry, end, sign in ((i, j-1, 1), (j-1, i, -1)):

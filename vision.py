@@ -1,4 +1,4 @@
-"""Read-only, local matching for the adventure map and the north-up minimap."""
+"""Read-only, local matching for the adventure map, minimap and matching puzzle."""
 from __future__ import annotations
 
 from functools import lru_cache
@@ -12,6 +12,9 @@ from atlas import ASSETS, REGIONS, Pose, Reading
 from features import detail, heading_stamp, light, map_contrast, marker_planes, small
 from heading import camera_yaw
 from hudscale import Labels
+from linkup import PairReader
+from layers import catalog
+from map_icons import MiniIcons
 
 cv.setNumThreads(3)
 cv.ocl.setUseOpenCL(False)
@@ -293,6 +296,8 @@ class Locator:
         self.large = LargeMap(db)
         self.mini = SmallMap(db)
         self.labels = Labels()
+        self.pair_reader = PairReader()
+        self.icons = MiniIcons(catalog())
         self.hud_scale = None
         self.last_size = None
         self.last_discovery = -1.e9
@@ -334,11 +339,18 @@ class Locator:
                 return None
         return light(window), (float(cx)-.5,float(cy)-.5)
 
-    def read(self, frame, stamp=None):
+    def read(self, frame, stamp=None, *, pairs=True, scan_icons=True):
         stamp = time.monotonic() if stamp is None else stamp
         h,w = frame.shape[:2]
         if min(h,w) < 320:
             return Reading("other", stamp)
+        if pairs:
+            board = self.pair_reader.read(frame,stamp)
+            if board is not None:
+                self.large.clear()
+                return Reading("pairs",stamp,size=(w,h),hud=board.pitch/156.45,board=board)
+        else:
+            self.pair_reader.clear()
         if self.last_size != (w,h):
             self.last_size, self.hud_scale = (w,h), None
             self.last_discovery = -1.e9
@@ -397,6 +409,7 @@ class Locator:
                 x0,y0=round(cx+.5)-radius,round(cy+.5)-radius
                 patch=frame[y0:y0+2*radius,x0:x0+2*radius]
                 heading=camera_yaw(patch,cx-x0,cy-y0,s)
-                return Reading("mini",stamp,pose,p,(w,h),s,heading=heading)
+                icons=self.icons.read(frame,pose,s,p) if scan_icons else ()
+                return Reading("mini",stamp,pose,p,(w,h),s,heading=heading,icons=icons)
             return Reading("mini_lost",stamp,size=(w,h),hud=s)
         return Reading("other",stamp,size=(w,h))

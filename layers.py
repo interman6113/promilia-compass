@@ -13,6 +13,7 @@ from atlas import ASSETS, REGIONS, Spot
 
 INDEX = ASSETS / "local-layers.json"
 DAILY = "cd"  # 每日刷新寶箱（候選位置）. This is a primary switch, not a picker entry.
+REPEATABLE = ("gather", "kibo", "boss")
 ELEMENTS = {"fire":"火", "water":"水", "wind":"風", "earth":"地", "ice":"冰",
             "thunder":"雷", "wood":"木", "light":"光", "dark":"暗", "none":"無"}
 JOBS = ("元素","耕作","手工","燃火","鍛造","澆水","採礦","照料","伐木","木工")
@@ -50,6 +51,7 @@ class Catalog:
         self.names = {}
         self.groups = defaultdict(list)
         self.kinds = {}
+        self.once = set()
         self.families = {}
         self.portraits = {}
         self.traits = {}
@@ -76,6 +78,8 @@ class Catalog:
                 raise ValueError("invalid layer metadata")
             if code != DAILY:
                 self.groups[kind].append(code)
+                if kind not in REPEATABLE:
+                    self.once.add(code)
             elif kind!="chest":
                 raise ValueError("invalid daily chest type")
             if kind in ("kibo","boss"):

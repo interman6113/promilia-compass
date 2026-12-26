@@ -122,6 +122,8 @@ class Coverage(unittest.TestCase):
 class Combined(unittest.TestCase):
     def setUp(self):
         self.b=Book()
+        # These fixtures address exact sample numbers on the reference trace.
+        self.b.set("kibo_route", False)
         self.n="west"
         self.place=REGIONS[self.n].base[24]
         self.r=sample(self.n,self.place.xy)
@@ -151,14 +153,17 @@ class Combined(unittest.TestCase):
         self.b.set("mode","eggs")
         self.assertFalse(layout(r,self.b).footprint)
         self.b.set("mode","stars")
-        self.b.set("auto",False)
-        self.assertFalse(layout(r,self.b).footprint)
+        self.assertTrue(layout(r,self.b).footprint)
+        self.b.set_running(False)
+        self.assertIsNone(layout(r,self.b))
+        self.b.set_running(True)
+        self.assertTrue(layout(r,self.b).footprint)
 
     def test_old_30m_default_upgrades_exactly_once(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             data=dict(format=1,zones={"west":{"checked":["A05"],"swept":[[10,20]]},"east":{}},
-                      settings={"radius":19,"patrol_radius":30,"mode":"both"})
+                      settings={"radius":19,"patrol_radius":30,"mode":"both","kibo_route":False})
             f=root/"progress.json"
             f.write_text(json.dumps(data),encoding="utf8")
             b=Book(root)
@@ -272,10 +277,10 @@ class Combined(unittest.TestCase):
             self.b.ingest(a)
             self.b.ingest(replace(self.r,stamp=1.15))
             self.assertFalse(self.trail.saved)
-        self.b.set("auto",False)
+        self.b.set_running(False)
         self.pair()
         self.assertFalse(self.trail.saved)
-        self.b.set("auto",True)
+        self.b.set_running(True)
         self.b.ingest(self.r)
         self.b.set("mode","stars")
         self.b.ingest(replace(self.r,stamp=1.15))
@@ -304,7 +309,7 @@ class Combined(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             old={"format":1,"zones":{"west":{"checked":["A07"],"round":3},"east":{"checked":["B08"]}},
-                 "settings":{"radius":19,"hide":True},"history":{"west":[{"checked":[]}]}}
+                 "settings":{"radius":19,"hide":True,"kibo_route":False},"history":{"west":[{"checked":[]}]}}
             (root/"progress.json").write_text(json.dumps(old),encoding="utf8")
             book=Book(root)
             self.assertEqual(book.settings["mode"],"both")

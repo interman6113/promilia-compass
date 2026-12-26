@@ -4,12 +4,14 @@ from __future__ import annotations
 from PyQt5.QtCore import QSize, Qt, pyqtSignal
 from PyQt5.QtGui import QColor, QFont, QIcon, QPalette
 from PyQt5.QtWidgets import (QAbstractItemView, QButtonGroup, QHBoxLayout, QLabel, QLineEdit, QSizePolicy,
-                             QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
+                             QMessageBox, QPushButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget)
 
-from atlas import REGIONS
+from atlas import ELEMENT_LAYERS, FACE_LAYERS, REGIONS, TENT_LAYERS
 from ink import layer_icon, portrait_pixmap
-from ui_theme import TEXT, MUTED
-from layers import ELEMENTS, GROUPS, JOBS
+from ui_theme import TEXT, MUTED, ACCENT
+from layers import ELEMENTS, GROUPS, JOBS, REPEATABLE
+
+TENT_TERMS = ("帳篷", "帳棚", "遊樂園", "綠勾")
 
 
 class KiboFilters(QWidget):
@@ -71,6 +73,10 @@ class LayerTree(QTreeWidget):
     """Make the whole row a check target. Leave the disclosure arrow to Qt."""
     def mousePressEvent(self, event):
         item = self.itemAt(event.pos())
+        if item and (not item.flags() & Qt.ItemIsUserCheckable or
+                     (self.columnAt(event.x())==2 and self.itemWidget(item,2))):
+            event.accept()
+            return
         if (item and event.button()==Qt.LeftButton
                 and event.pos().x() >= self.visualItemRect(item).left()):
             self.setCurrentItem(item)
@@ -83,6 +89,7 @@ class LayerTree(QTreeWidget):
 class LayerPicker(QWidget):
     applied = pyqtSignal(object)
     dismissed = pyqtSignal()
+    resetDone = pyqtSignal(str,str)
 
     def __init__(self, book):
         super().__init__()
@@ -114,7 +121,7 @@ class LayerPicker(QWidget):
         palette = self.search.palette()
         palette.setColor(QPalette.PlaceholderText, QColor(MUTED))
         self.search.setPalette(palette)
-        self.search.setPlaceholderText("搜尋機關、寶箱、採集物或奇波名稱")
+        self.search.setPlaceholderText("搜尋名稱，或輸入「帳篷」找可辨認綠勾的點")
         self.search.setAccessibleName("搜尋圖層")
         self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.filter)
@@ -133,13 +140,15 @@ class LayerPicker(QWidget):
         counts = QLabel("未訪 / 總數")
         counts.setObjectName("hint")
         row.addWidget(counts)
+        row.addSpacing(70)
         v.addLayout(row)
         tree = self.tree = LayerTree()
-        tree.setColumnCount(2)
+        tree.setColumnCount(3)
         tree.setHeaderHidden(True)
         tree.header().setStretchLastSection(False)
         tree.header().setSectionResizeMode(0, tree.header().Stretch)
-        tree.setColumnWidth(1,112)
+        tree.setColumnWidth(1,102)
+        tree.setColumnWidth(2,66)
         tree.setIconSize(QSize(30,30))
         tree.setIndentation(18)
         tree.setUniformRowHeights(True)
@@ -151,13 +160,23 @@ class LayerPicker(QWidget):
         v.addWidget(tree,1)
         self.items = {}
         self.parents = {}
+        self.sections = {}
+        self.reset_buttons = {}
         self.sizes = {}
         self.busy = True
-        for kind, title in GROUPS.items():
+        for kind in (*REPEATABLE, *(k for k in GROUPS if k not in REPEATABLE)):
             codes = self.index.groups.get(kind,())
             if not codes:
                 continue
-            parent = QTreeWidgetItem(tree, [title])
+            once = kind not in REPEATABLE
+            if once not in self.sections:
+                heading = "一次性探索　·　圖示判定或手動確認" if once else "可重複探索　·　經過自動打勾"
+                section = QTreeWidgetItem(tree, [heading])
+                section.setFirstColumnSpanned(True)
+                section.setFlags(Qt.ItemIsEnabled)
+                section.setForeground(0,QColor(ACCENT))
+                self.sections[once] = section
+            parent = QTreeWidgetItem(tree, [GROUPS[kind]])
             parent.setFlags(Qt.ItemIsEnabled | Qt.ItemIsUserCheckable)
             parent.setCheckState(0,Qt.Unchecked)
             parent.setIcon(0,layer_icon(kind))
@@ -181,6 +200,21 @@ class LayerPicker(QWidget):
                 item.setToolTip(0,title)
                 if kind in ("kibo","boss"):
                     item.setIcon(0,layer_icon(kind,self.index.portraits.get(key,b"")))
+                elif key in TENT_LAYERS:
+                    item.setIcon(0,layer_icon("tent"))
+                    item.setToolTip(0,title+"\n經過時看清帳篷綠勾就會記錄。重疊的挑戰和獎勵寶箱會一起記錄。")
+                elif key in FACE_LAYERS:
+                    item.setIcon(0,layer_icon("umi" if key=="wu" else "element"))
+                    face = "白色長臉" if key=="wu" else "白色圓臉"
+                    item.setToolTip(0,title+f"\n靠近時連續確認沒有{face}就會記錄，即使沒選此分類。")
+                if key in self.index.once:
+                    reset=QPushButton("重置")
+                    reset.setObjectName("resetLayer")
+                    reset.setCursor(Qt.PointingHandCursor)
+                    reset.setAccessibleName(f"重置本區的{name}")
+                    reset.clicked.connect(lambda _checked, code=key:self.reset_one(code))
+                    tree.setItemWidget(item,2,reset)
+                    self.reset_buttons[key]=reset
                 if key in self.index.traits:
                     elements,jobs=self.index.traits[key]
                     item.setToolTip(0,title+"　"+"／".join(ELEMENTS[k] for k in ELEMENTS if k in elements)+
@@ -196,7 +230,7 @@ class LayerPicker(QWidget):
         self.summary.setObjectName("section")
         self.summary.setTextFormat(Qt.PlainText)
         v.addWidget(self.summary)
-        self.help = QLabel("點整列勾選，按左側箭頭展開細項。靠近就算已訪，按 Ctrl + F7 復原。")
+        self.help = QLabel()
         self.help.setWordWrap(True)
         self.help.setObjectName("hint")
         v.addWidget(self.help)
@@ -237,10 +271,49 @@ class LayerPicker(QWidget):
             item.setText(1,f"{remaining} / {len(points)}" if points else "本區無")
             item.setForeground(1,QColor(TEXT if remaining else MUTED))
             item.setCheckState(0,Qt.Checked if key in chosen else Qt.Unchecked)
+            if key in self.reset_buttons:
+                button=self.reset_buttons[key]
+                done=len(points)-remaining
+                button.setEnabled(bool(done))
+                button.setToolTip(f"重置{REGIONS[zone].name}的「{self.index.names[key]}」已完成 {done} 筆"
+                                  if done else "本區沒有可重置的進度")
         self.filter(self.search.text(),expand=False)
         self.update_totals()
         self.busy = False
         self.refresh()
+
+    def show_progress(self):
+        # Jump to the first selected item with progress instead of showing
+        # the entire collapsed tree behind the progress management button.
+        selected=[k for k in self.chosen() if k in self.reset_buttons]
+        if selected:
+            key=next((k for k in selected if self.reset_buttons[k].isEnabled()),selected[0])
+            item=self.items[key]
+            item.parent().setExpanded(True)
+            self.tree.scrollToItem(item,QAbstractItemView.PositionAtCenter)
+
+    def reset_one(self, code):
+        zone=self.zone
+        keys=self.book.locked_in_layer(zone,code)
+        if not keys:
+            return
+        name=self.index.names[code]
+        box=QMessageBox(self)
+        box.setWindowTitle("重置一次性探索")
+        box.setTextFormat(Qt.PlainText)
+        box.setText(f"重置「{REGIONS[zone].name}」的「{name}」？")
+        box.setInformativeText(f"只清除這個細項已完成的 {len(keys)} 筆記錄。其他分類和地圖會保留。重置後無法復原。")
+        cancel=box.addButton("取消",QMessageBox.RejectRole)
+        reset=box.addButton("確認重置",QMessageBox.DestructiveRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec_()
+        confirmed=box.clickedButton() is reset
+        box.deleteLater()
+        if confirmed and self.book.reset_layer(zone,code,keys):
+            self.load(self.zone,preserve=True)
+            self.resetDone.emit(zone,code)
+            self.note.setText(f"已重置「{REGIONS[zone].name}」的「{name}」。其餘進度已保留。")
 
     def chosen(self):
         return [key for key,item in self.items.items() if item.checkState(0)==Qt.Checked]
@@ -258,7 +331,7 @@ class LayerPicker(QWidget):
             hint=f"本區符合 {local} 種奇波" if visible else "沒有符合的奇波"
             self.help.setText("勾選「奇波出沒」可全選符合條件的奇波。切換篩選會保留勾選。")
         else:
-            self.help.setText("點整列勾選。按奇波左側箭頭，可依屬性和家園工種篩選。")
+            self.help.setText("按左側箭頭展開細項。一次性進度只可逐項重置，刷新會保留。")
         self.region.setText(REGIONS[self.zone].name+"  ·  "+hint)
 
     def on_expansion(self,item):
@@ -279,21 +352,28 @@ class LayerPicker(QWidget):
     def filter(self, text, expand=True):
         self._filtering=True
         needle = text.strip().casefold()
+        group = TENT_LAYERS if needle in TENT_TERMS else {
+            "元素解謎":ELEMENT_LAYERS, "圖示消失":FACE_LAYERS, "屋咪":{"wu"}
+        }.get(needle)
         element,job=self.filters.criteria()
         for kind, parent in self.parents.items():
-            matches = not needle or needle in GROUPS[kind].casefold()
+            section=self.sections[kind not in REPEATABLE]
+            matches = not needle or needle in GROUPS[kind].casefold() or needle in section.text(0)
             visible = False
             for key in self.index.groups[kind]:
                 item = self.items[key]
-                show = matches or needle in item.text(0).casefold()
+                show = key in group if group else matches or needle in item.text(0).casefold()
                 if kind=="kibo":
                     show = show and self.index.matches_kibo(key,element,job)
                 item.setHidden(not show)
                 visible |= show
-            active=kind=="kibo" and bool(element or job)
+            active=kind=="kibo" and bool(element or job) and not group
             parent.setHidden(not visible and not active)
             if expand:
                 parent.setExpanded(active or bool(needle and visible))
+        for once, section in self.sections.items():
+            section.setHidden(not any(not parent.isHidden() for kind,parent in self.parents.items()
+                                      if (kind not in REPEATABLE)==once))
         kibo=self.parents.get("kibo")
         self.filters.setVisible(bool(self.index.traits and kibo and kibo.isExpanded() and not kibo.isHidden()))
         self._filtering=False

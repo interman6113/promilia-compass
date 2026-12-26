@@ -3,12 +3,27 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import TYPE_CHECKING, Literal
 import json
 import math
 
+if TYPE_CHECKING:
+    from linkup import Board
+
 ASSETS = Path(__file__).resolve().parent / "assets"
-VERSION = "3.4.4"
+VERSION = "3.5.5"
 RAW = json.loads((ASSETS / "points.json").read_text("utf-8"))
+
+# Shared in-game symbol only. Keep each category, key and world position separate.
+TENT_LAYERS = frozenset((
+    "hg", "ck", "cr", "hc", "hz", "hm", "h3", "h5", "h6", "h8", "h9", "h11", "h13",
+    "h14", "h18", "h19", "h21", "h23", "h24", "h26", "h28", "h29", "h31", "h35", "h41",
+))
+# Ordinary Umi and elemental puzzles disappear once solved. The jar challenge
+# (h31) has its own tent and must never be inferred from a missing face.
+ELEMENT_LAYERS = frozenset(("pa","pd","pe","pf","pi","pl","pn","pt","pw"))
+FACE_LAYERS = ELEMENT_LAYERS | {"wu"}
+ICON_LAYERS = TENT_LAYERS | FACE_LAYERS
 
 
 @dataclass(frozen=True)
@@ -32,6 +47,10 @@ class Spot:
     @property
     def special(self):
         return self.kind not in ("normal", "stripe", "custom")
+
+    @property
+    def icon_kind(self):
+        return "tent" if self.layer in TENT_LAYERS else self.kind
 
 
 @dataclass(frozen=True)
@@ -99,10 +118,23 @@ class Pose:
     def world(self, x, y):
         return (x-self.dx)/self.scale, (y-self.dy)/self.scale
 
+    def readable_face(self,hud,player,spot):
+        """Keep absence checks off the player arrow and the fading map rim."""
+        distance = math.dist(spot.xy,player)
+        return (self.quality>=.50 and distance<=40*REGIONS[self.zone].units
+                and 42*hud<=distance*self.scale<=120*hud)
+
+
+@dataclass(frozen=True)
+class IconObservation:
+    key: str
+    state: Literal["checked", "visible", "clear", "uncertain"]
+    xy: tuple[float, float] | None = None
+
 
 @dataclass(frozen=True)
 class Reading:
-    mode: str  # map, mini, map_lost, mini_lost, other, waiting, hidden, error
+    mode: str  # map, mini, map_lost, mini_lost, pairs, other, waiting, hidden, error
     stamp: float
     pose: Pose | None = None
     player: tuple[float, float] | None = None
@@ -113,6 +145,9 @@ class Reading:
     hwnd: int = 0
     offset: tuple[int, int] = (0, 0)
     heading: float | None = None  # camera view fan, independent of character facing
+    board: Board | None = None
+    # An omitted or uncertain key must never count as a missing face.
+    icons: tuple[IconObservation, ...] = ()
 
     @property
     def zone(self):

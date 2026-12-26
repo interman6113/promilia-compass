@@ -28,6 +28,23 @@ class Visits(unittest.TestCase):
             self.assertTrue(all(z.contains(p.xy) for p in z.base))
             self.assertEqual(len({p.key for p in z.base}),len(z.base))
 
+    def test_old_follow_preference_is_ignored_without_resetting_visits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root=Path(folder)
+            b=Book(root)
+            b.set("zone","west")
+            b.toggle(self.n,self.s.key)
+            path=root/"progress.json"
+            saved=json.loads(path.read_text("utf8"))
+            saved["settings"]["follow"]=False
+            path.write_text(json.dumps(saved),"utf8")
+            restored=Book(root)
+            self.assertNotIn("follow",restored.settings)
+            self.assertEqual(restored.settings["zone"],"west")
+            self.assertEqual(restored.zones,b.zones)
+            restored.save()
+            self.assertNotIn("follow",json.loads(path.read_text("utf8"))["settings"])
+
     def test_flight(self):
         self.assertEqual(self.sample(-20),[])
         self.assertEqual(self.sample(-10),[self.s.key])
@@ -90,10 +107,10 @@ class Visits(unittest.TestCase):
         self.assertEqual(self.b.count(self.n)[0],0)
 
     def test_pause(self):
-        self.b.set("auto",False)
+        self.b.set_running(False)
         for i in (0,0,0,1,4):self.sample(i)
         self.assertEqual(self.b.count(self.n)[0],0)
-        self.b.set("auto",True)
+        self.b.set_running(True)
         self.sample()
         self.assertEqual(self.sample(),[self.s.key])
 

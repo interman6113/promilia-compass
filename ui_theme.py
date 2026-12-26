@@ -45,6 +45,8 @@ QPushButton#tab {
 QPushButton#tab:hover, QPushButton#tab:focus { background: $control; color: $text; }
 QPushButton#tab:checked { color: $text; border-bottom-color: $accent; }
 QPushButton#layer, QPushButton#resume, QPushButton#picker { padding: 2px 5px; }
+QPushButton#resetLayer { padding: 1px; margin: 5px 3px; font-size: 12px; border-radius: 4px; }
+QPushButton#resetLayer:disabled { background: transparent; border-color: transparent; color: $muted; font-weight: normal; }
 QPushButton#layer { color: $muted; }
 QPushButton#layer:checked { color: $text; }
 QPushButton#layer:focus, QPushButton#picker:focus, QPushButton#resume:focus { border-color: $accent; }

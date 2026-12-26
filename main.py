@@ -1,13 +1,13 @@
 """Star Egg Map entry point."""
 from __future__ import annotations
-import ctypes as ct
 import logging
 from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import sys
 
-from desktop import setup_dpi, kernel, user, data_folder
+from desktop import setup_dpi, user, data_folder
+import startup
 
 
 def configure():
@@ -35,7 +35,7 @@ def self_test():
     import windows_capture
     from PyQt5.QtGui import QImage,QPainter
     from PyQt5.QtWidgets import QApplication
-    from atlas import REGIONS,Pose,Reading
+    from atlas import REGIONS,Pose,Reading,IconObservation
     from overlay import layout,render
     from progress import Book
     from route import problem,optimize
@@ -86,6 +86,9 @@ def self_test():
         p.end()
     from layers import DAILY, INDEX
     if INDEX.is_file():
+        if book.catalog.groups.get("kibo") and any(
+                not path.plan_id or path.contacts is None for path in book.patrol.values()):
+            return 16
         from layer_picker import LayerPicker
         picker=LayerPicker(book)
         picker.load(n)
@@ -100,6 +103,47 @@ def self_test():
         if (book.show_eggs or book.show_stars or plan.patrol or plan.star_count or
                 not plan.guide or not plan.guide.title or plan.guide.kind!="puzzle"):
             return 9
+        # Exercise fixed rules and the scoped reset in the actual packaged
+        # program. All state in this smoke test lives only in memory.
+        if spot.layer not in picker.reset_buttons or "auto" in book.settings:
+            return 17
+        nearby=replace(r,player=spot.xy,stamp=2.)
+        stable=replace(nearby,stamp=2.15)
+        if book.ingest(nearby) or book.ingest(stable) or book.confirm_manual(stable)!=spot:
+            return 18
+        book.reset(n)
+        if book.undo(n) or book.locked_in_layer(n,spot.layer)!={spot.key}:
+            return 19
+        if not book.reset_layer(n,spot.layer,{spot.key}) or book.count(n)[0]:
+            return 20
+        guards=book.catalog.by_layer[n].get("hg")
+        if guards:
+            sample=Book(index=book.catalog)
+            sample.select_layers(["hg"])
+            guard=guards[0]
+            x,y=guard.xy
+            probe=replace(r,pose=Pose(n,1.,145-x,123-y),player=guard.xy)
+            if guard.icon_kind!="tent" or picker.items["hg"].icon(0).isNull():
+                return 22
+            mark=IconObservation(guard.key,"checked",guard.xy)
+            for i in range(5):
+                ids=sample.ingest(replace(probe,stamp=3.+i*.11,icons=(mark,) if i>=2 else ()))
+                if ids!=([guard.key] if i==4 else []):
+                    return 23
+        faces=book.catalog.by_layer[n].get("wu")
+        if faces:
+            sample=Book(index=book.catalog)
+            sample.set("mode","stars")
+            umi=faces[0]
+            player=(umi.x-36,umi.y)
+            probe=replace(r,pose=Pose(n,1.,145-player[0],123-player[1]),player=player)
+            if picker.items["wu"].icon(0).isNull():
+                return 24
+            for i in range(10):
+                face=IconObservation(umi.key,"visible" if i<3 else "clear")
+                ids=sample.ingest(replace(probe,stamp=4.+i*.13,icons=(face,)))
+                if ids!=([umi.key] if i==8 else []) or sample.locked:
+                    return 25
         p=QPainter(image)
         render(p,plan,1920,1080)
         p.end()
@@ -111,6 +155,13 @@ def self_test():
             plan=layout(r,book)
             if not (plan.count and plan.daily_count and plan.star_count) or DAILY in picker.items:
                 return 11
+            sample=Book(index=book.catalog)
+            sample.set("mode","daily")
+            chest=sample.spots(n)[0]
+            at=replace(r,player=chest.xy,stamp=3.)
+            sample.ingest(at)
+            if chest.key not in sample.ingest(replace(at,stamp=3.15)) or sample.locked:
+                return 21
             p=QPainter(image)
             render(p,plan,1920,1080)
             p.end()
@@ -124,6 +175,17 @@ def self_test():
             picker.filters.jobs["澆水"].click()
             if not any(not picker.items[key].isHidden() for key in book.catalog.groups["kibo"]):
                 return 13
+    from linkup import Board,recommend
+    moves,complete=recommend(((0,1),(11,13),(38,49)))
+    if not complete or len(moves)!=3:
+        return 14
+    board=Board(567.,261.,78.25,6,moves,complete,True)
+    plan=layout(Reading("pairs",2.,size=(1920,1080),board=board),book)
+    if not plan or plan.board!=board or plan.guide or plan.pins:
+        return 15
+    p=QPainter(image)
+    render(p,plan,1920,1080)
+    p.end()
     return 0
 
 
@@ -150,17 +212,40 @@ def run():
                 import traceback
                 traceback.print_exc()
             return 10
-    configure()
-    sys.excepthook=report
-    mutex=kernel.CreateMutexW(None,False,"Local\\StarEggMap_Desktop_1")
-    if ct.get_last_error()==183:
-        hwnd=user.FindWindowW(None,"星原尋蛋")
+    restart=None
+    if sys.argv[1:2]==[startup.RESTART]:
+        if len(sys.argv)!=3 or not startup.packaged():
+            return 10
+        restart=sys.argv[2]
+    mutex=startup.acquire_instance(restart)
+    if not mutex:
+        if restart is not None:
+            return 12
+        hwnd=user.FindWindowW(None,"星原尋蛋") or user.FindWindowW(None,"星原尋蛋 · 啟動權限")
         if hwnd:
             user.ShowWindow(hwnd,9)
             user.SetForegroundWindow(hwnd)
         else:
             user.MessageBoxW(0,"星原尋蛋已在執行中，請查看工作列。","星原尋蛋",0x40)
         return 0
+    try:
+        code,folder=show_window()
+    finally:
+        startup.release_instance(mutex)
+    if folder:
+        try:
+            # The profile is saved and the single-instance lock is released.
+            os.replace(folder/"prepared",folder/"install")
+        except OSError:
+            logging.getLogger("eggmap").exception("Update could not be committed")
+            import installer
+            installer.launch(installer.executable())
+    return code
+
+
+def show_window():
+    root=configure()
+    sys.excepthook=report
     from PyQt5.QtCore import Qt, QTimer
     from PyQt5.QtWidgets import QApplication
     from PyQt5.QtGui import QIcon
@@ -170,10 +255,20 @@ def run():
     app=QApplication(sys.argv[:1])
     app.setApplicationName("星原尋蛋")
     app.setStyle("Fusion")
-    from panel import Window
+    from panel import Window, StartupDialog
     from ink import app_mark
     app.setWindowIcon(QIcon(app_mark()))
+    message=""
+    # Update handoffs, the invited child and self-tests must never prompt again.
+    if len(sys.argv)==1:
+        app.setQuitOnLastWindowClosed(False)
+        handed_off,message=startup.prepare_launch(root,StartupDialog.choose)
+        if handed_off:
+            return 0,None
+        app.setQuitOnLastWindowClosed(True)
     panel=Window()
+    if message:
+        panel.note(message,8)
     screen=app.primaryScreen()
     # Prefer a regular-height non-game display when one is available.
     from desktop import game_window,client
@@ -198,20 +293,7 @@ def run():
     if len(sys.argv)==3 and sys.argv[1]=="--finish-update" and getattr(sys,"frozen",False):
         import installer
         QTimer.singleShot(250,lambda:installer.finish(sys.argv[2],panel))
-    code=app.exec_()
-    if mutex:
-        kernel.CloseHandle(ct.c_void_p(mutex))
-    if panel.pending_update:
-        folder=panel.pending_update
-        try:
-            # Only let the helper proceed after the profile is saved and the
-            # single-instance lock is released. Windows may still lock the EXE.
-            os.replace(folder/"prepared",folder/"install")
-        except OSError:
-            logging.getLogger("eggmap").exception("Update could not be committed")
-            import installer
-            installer.launch(installer.executable())
-    return code
+    return app.exec_(),panel.pending_update
 
 
 if __name__=="__main__":

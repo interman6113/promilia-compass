@@ -19,6 +19,7 @@ LAYER_TONES = {
     "chest": "#ffd080", "puzzle": "#89dcff", "gather": "#b8ee83",
     "kibo": "#ffa99e", "boss": "#ff8688", "challenge": "#dbb4ff",
     "collect": "#ffb6e7", "facility": "#e1dad3", "tele": "#84efe5",
+    "tent": "#fff3d3",
 }
 COLORS = {
     "normal": ("#fffdeb","#ffe28b","#efac48","#955922"),
@@ -159,6 +160,20 @@ def layer_glyph(p, kind, *, monochrome=False):
         p.setPen(line(ui_theme.BASE if monochrome else "#57351d",1.7))
         p.drawLine(QPointF(-7,-1),QPointF(7,-1))
         p.drawRoundedRect(QRectF(-1.6,-1.8,3.2,3.8),.7,.7)
+    elif monochrome and kind in ("umi","element"):
+        # Minimap silhouettes in the picker. Keep normal category colours
+        # and pins on the map so the overlay is distinct from game icons.
+        if kind=="umi":
+            p.drawPath(path([(-5,-9),(0,-3),(5,-9),(5,7),(2,6),
+                             (0,7),(-2,6),(-5,7)],True))
+        else:
+            p.drawEllipse(QPointF(0,2.2),6.4,5.5)
+            for sign in (-1,1):
+                p.drawPath(path([(0,-2),(sign*1.5,-6),(sign*6.6,-8),
+                                 (sign*5,-3),(sign*2,0)],True))
+        p.setBrush(QColor(ui_theme.BASE))
+        for x in (-2.1,2.1):
+            p.drawEllipse(QPointF(x,1.8),1.1,1.5)
     elif kind=="puzzle":
         p.drawPath(path([(0,-8),(8,0),(0,8),(-8,0)],True))
         p.setPen(line(ui_theme.BASE if monochrome else "#15526d",2.1))
@@ -177,6 +192,15 @@ def layer_glyph(p, kind, *, monochrome=False):
         for x,y in ((-5.6,-1.9),(-2.1,-5.1),(2.1,-5.1),(5.6,-1.9)):
             p.drawEllipse(QPointF(x,y),1.65,2.1)
         p.drawEllipse(QPointF(0,3.3),4.9,3.5)
+    elif kind=="tent":
+        # One-colour pennant and canopy, with an open doorway at small sizes.
+        p.drawPath(path([(-.8,-8.9),(5,-7.1),(.8,-5.7),(.8,-4.6),
+                         (8.6,1.1),(-8.6,1.1),(-.8,-4.6)],True))
+        p.drawPath(path([(-6.3,2.1),(6.3,2.1),(7,6.2),(2.4,6.2),
+                         (0,2.3),(-2.4,6.2),(-7,6.2)],True))
+        p.setBrush(QColor(ui_theme.BASE if monochrome else "#132931"))
+        for sign in (-1,1):
+            p.drawPath(path([(.35*sign,-3.5),(4.9*sign,1.2),(2.5*sign,1.2)],True))
     elif kind=="challenge":
         p.drawPath(path([(-4,7),(-4,-7),(6,-4),(-2,0),(-2,7)],True))
     elif kind=="boss":
@@ -366,6 +390,9 @@ def draw_tool(p,name,color=TEXT):
     if name=="reset":
         p.drawArc(QRectF(3.6,3.6,16.8,16.8),46*16,287*16)
         p.drawPath(path([(19.5,2.9),(19.5,8.1),(14.5,8.1)]))
+    if name=="swap":
+        p.drawPath(path([(3,8),(20,8),(15.5,3.5)]))
+        p.drawPath(path([(21,16),(4,16),(8.5,20.5)]))
     if name=="gear":
         for y,x in [(5.5,8),(12,16),(18.5,10)]:
             p.drawLine(QPointF(3,y),QPointF(x-3,y))

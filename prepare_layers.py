@@ -178,6 +178,7 @@ def extract():
 def build():
     from atlas import REGIONS
     from layers import Catalog, world_xy
+    import plan_patrol
     data = extract()
     index = data["index"]
     catalog = Catalog(index)
@@ -195,6 +196,7 @@ def build():
         if len(matches) < .9 * len(region.base):
             raise ValueError("Wiki 與本機地圖的座標對不上")
         print(region.name, len(catalog.by_key[zone]), "points,", len(matches), "aligned egg anchors")
+    plan_patrol.build(catalog)
     temp = FILE.with_suffix(".tmp")
     temp.write_text(json.dumps(index, ensure_ascii=False, separators=(",",":")), "utf8")
     temp.replace(FILE)

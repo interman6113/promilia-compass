@@ -211,7 +211,11 @@ class MapView(QWidget):
             toggle=remove=add=edit=None
             if spot:
                 checked=spot.key in self.book.zones[self.zone]["checked"]
-                toggle=menu.addAction("取消勾選" if checked else "標為已去過")
+                if self.book.one_time(zone,spot.key):
+                    toggle=menu.addAction("已鎖定，請在分類中重置" if checked else "確認完成並鎖定")
+                    toggle.setEnabled(not checked)
+                else:
+                    toggle=menu.addAction("取消勾選" if checked else "標為已去過")
                 remove=menu.addAction("移除自訂點") if spot.kind=="custom" else None
             elif self.book.show_eggs and self.reg.contains(pos):
                 add=menu.addAction("在這裡新增蛋點")
@@ -245,8 +249,12 @@ class MapView(QWidget):
         if self.hover!=k:
             self.hover=k
             if p:
-                state="已去過" if k in self.book.zones[self.zone]["checked"] else "未去過"
-                QToolTip.showText(e.globalPos(),f"{p.label}　{state}　·　點一下切換",self)
+                done=k in self.book.zones[self.zone]["checked"]
+                if self.book.one_time(self.zone,k):
+                    state="已鎖定　·　請在分類中重置" if done else "點一下確認完成並鎖定"
+                else:
+                    state=("已去過" if done else "未去過")+"　·　點一下切換"
+                QToolTip.showText(e.globalPos(),f"{p.label}　{state}",self)
                 self.setCursor(Qt.PointingHandCursor)
             elif i is not None:
                 state="已巡過" if self.book.patrol[self.zone].mask[i] else "未巡過"
@@ -317,7 +325,7 @@ class MapView(QWidget):
                 return a*z+dx,b*z+dy
             trail=self.book.patrol[self.zone]
             if (v and v.zone==self.zone and v.player and v.mode in ("mini","map")
-                    and self.book.settings["auto"] and not trail.done):
+                    and self.book.running and not trail.done):
                 radius=self.book.settings["patrol_radius"]*self.reg.units*z
                 patrol_ring(p,*project(v.player),radius*self.reg.ax,radius*self.reg.ay)
             parts=[(state,[project(xy) for xy in coords]) for state,coords in trail.parts]
@@ -342,7 +350,7 @@ class MapView(QWidget):
             if not (-24<x<self.width()+24 and -24<y<self.height()+24):
                 continue
             icon_egg(p,x,y,size*(1.19 if pt.key==self.hover else 1.0),
-                     pt.kind,visited,emphasis=pt.key==self.hover or (guide and guide.key==pt.key),
+                     pt.icon_kind,visited,emphasis=pt.key==self.hover or (guide and guide.key==pt.key),
                      subdued=visited,portrait=pt.portrait)
         if v and v.zone==self.zone and v.player:
             x,y=self.reg.to_ref(*v.player)

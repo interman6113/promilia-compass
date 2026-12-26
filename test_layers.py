@@ -11,8 +11,8 @@ from unittest.mock import patch
 from atlas import Pose, Reading, REGIONS, Spot
 from layers import Catalog, DAILY, INDEX, catalog, visible_markers, world_xy
 from overlay import layout
-from progress import Book, MODES, PRIMARY
-from route import Planner, LOCAL_STOPS
+from progress import Book, DEFAULTS, MODES, PRIMARY
+from route import Planner, Route, LOCAL_STOPS
 
 ZONE = "east"
 TYPES = {"a": ["puzzle", "火屬性解謎"], "b": ["chest", "寶箱"], DAILY:["chest","每日刷新寶箱（候選位置）"],
@@ -83,7 +83,7 @@ class ExploreTests(unittest.TestCase):
         b = self.b
         egg = REGIONS[ZONE].base[0]
         trail = b.patrol[ZONE]
-        b.select_layers(["a"])
+        b.select_layers(["c"])
         for xy in (egg.xy, tuple(trail.nodes[0])):
             b.ingest(reading(xy,1))
             b.ingest(reading(xy,1.15))
@@ -92,20 +92,20 @@ class ExploreTests(unittest.TestCase):
         b.set("mode","both")
         b.ingest(reading(self.loc,2))
         b.ingest(reading(self.loc,2.15))
-        self.assertNotIn("w:p",b.zones[ZONE]["checked"])
-        b.select_layers(["a"])
+        self.assertNotIn("w:leaf",b.zones[ZONE]["checked"])
+        b.select_layers(["c"])
         self.assertFalse(b.ingest(reading(self.loc,2.30)))
-        self.assertEqual(b.ingest(reading(self.loc,2.45)), ["w:p"])
+        self.assertEqual(b.ingest(reading(self.loc,2.45)), ["w:leaf"])
         self.assertIsNone(b.target(reading(self.loc)))
         self.assertFalse(b.guiding_stars(ZONE))
 
     def test_overlap_resume_counts_only_the_current_position(self):
-        # A puzzle, egg and daily chest share each location along the patrol.
+        # A herb, egg and daily chest share each location along the patrol.
         zones = {}
         for n, region in REGIONS.items():
             zones[n] = [[code, 2*p.x-4096, 4096-2*p.y, code+str(i)]
                         for i,p in enumerate((region.base[0],region.base[-1]))
-                        for code in ("a",DAILY)]
+                        for code in ("c",DAILY)]
         idx = Catalog({"format":1, "kinds":TYPES, "zones":zones})
         for n, region in REGIONS.items():
             for mode in ("mini","map"):
@@ -113,7 +113,7 @@ class ExploreTests(unittest.TestCase):
                     first,last = region.base[0],region.base[-1]
                     b = Book(Path(tmp),idx)
                     b.set("mode","all")
-                    b.select_layers(["a"])
+                    b.select_layers(["c"])
                     b = Book(Path(tmp),idx)
                     fail = AssertionError("inactive layer evaluated")
                     with patch("progress.Patrol",side_effect=fail), \
@@ -123,13 +123,13 @@ class ExploreTests(unittest.TestCase):
                         for i,p in enumerate((first,last)):
                             b.ingest(reading(p.xy,i+1.,mode,n))
                             r = reading(p.xy,i+1.14,mode,n)
-                            self.assertEqual(b.ingest(r),["w:a"+str(i)])
+                            self.assertEqual(b.ingest(r),["w:c"+str(i)])
                             plan = layout(r,b)
                             self.assertFalse(plan.daily_count or plan.star_count or plan.patrol)
                         self.assertIsNone(b.target(r))
                         self.assertFalse(b.edit_patrol(n,0,True))
                         self.assertFalse(b.add(n,region.to_world(200,200)))
-                        self.assertEqual(set(b.zones[n]["checked"]),{"w:a0","w:a1"})
+                        self.assertEqual(set(b.zones[n]["checked"]),{"w:c0","w:c1"})
                         self.assertFalse(b.zones[n]["swept"])
                     b.set("mode",b.settings["return_mode"])
                     self.assertIsNone(b.previous)
@@ -151,8 +151,8 @@ class ExploreTests(unittest.TestCase):
             egg = REGIONS[ZONE].base[0].key
             b.toggle(ZONE,egg)
             b.toggle(ZONE,"w:daily_1")
-            b.select_layers(["a"])
-            b.toggle(ZONE,"w:p")
+            b.select_layers(["c"])
+            b.toggle(ZONE,"w:leaf")
             # Round-trip a pre-isolation profile with no per-group quota flag.
             path = root/"progress.json"
             data = json.loads(path.read_bytes())
@@ -161,21 +161,21 @@ class ExploreTests(unittest.TestCase):
             path.write_text(json.dumps(data),encoding="utf-8")
             b = Book(root,self.index)
             for _ in range(32):
-                b.toggle(ZONE,"w:p")
+                b.toggle(ZONE,"w:leaf")
             b = Book(root,self.index)
             self.assertEqual(len(b.history[ZONE]),32)
             b.set("mode","all")
             self.assertTrue(b.undo(ZONE))
             self.assertTrue(b.undo(ZONE))
             self.assertFalse(b.undo(ZONE))
-            self.assertEqual(b.zones[ZONE]["checked"],["w:p"])
+            self.assertEqual(b.zones[ZONE]["checked"],["w:leaf"])
             for p in REGIONS[ZONE].base[:32]:
                 b.toggle(ZONE,p.key)
-            b.select_layers(["a"])
+            b.select_layers(["c"])
             b = Book(root,self.index)
             self.assertEqual(len(b.history[ZONE]),60)
             self.assertTrue(b.undo(ZONE))
-            self.assertNotIn("w:p",b.zones[ZONE]["checked"])
+            self.assertNotIn("w:leaf",b.zones[ZONE]["checked"])
             self.assertEqual(len(b.zones[ZONE]["checked"]),32)
 
     def test_all_primary_switches_and_no_empty_selection(self):
@@ -195,6 +195,183 @@ class ExploreTests(unittest.TestCase):
         self.assertEqual([s.key for s in b.spots(ZONE)],["w:daily_1"])
         self.assertIsNone(b.target(reading(self.loc,zone="west")))
         self.assertEqual(b.daily_count("west"),(0,0))
+
+    def test_manual_lock_prompt_follows_confirmation_boundary(self):
+        b=self.b
+        b.select_layers(["a","b"])
+        x,y=self.loc
+        def move(m,start):
+            pos=(x+m*REGIONS[ZONE].units,y)
+            for stamp in (start,start+.13):
+                r=reading(pos,stamp)
+                self.assertFalse(b.ingest(r))
+            return r
+        r=move(0,1)
+        locked=b.confirmable(r)
+        self.assertEqual(locked.key,"w:p")
+        self.assertIn("完成請按 O",layout(r,b).toast)
+        self.assertEqual(b.count(ZONE),(0,2))
+        self.assertTrue(b.manual_prompt(move(16,2)))
+        r=move(35,3)
+        self.assertIn("完成請按 O",layout(r,b).toast)
+        self.assertEqual(b.confirmable(r),locked)
+        # At the chest and at 1000 m the original puzzle still owns the key.
+        r=move(250/REGIONS[ZONE].units,4)
+        self.assertEqual(layout(r,b).guide.key,locked.key)
+        r=move(1000,5)
+        self.assertIn("完成請按 O",layout(r,b).toast)
+        self.assertEqual(b.confirm_manual(r),locked)
+        self.assertFalse(b.manual_prompt(r))
+        self.assertIsNone(b.confirm_manual(r))
+        self.assertEqual(b.zones[ZONE]["checked"],["w:p"])
+        self.assertFalse(b.undo(ZONE))
+        self.assertTrue(b.reset_layer(ZONE,"a",{"w:p"}))
+        r=move(0,6)
+        self.assertEqual(b.confirmable(r),locked)
+        old=r
+        r=move(1000.01,7)
+        self.assertIsNone(b.confirm_manual(old))
+        self.assertEqual(b.confirmable(r).key,"w:box")
+        self.assertNotIn(locked.key,b.zones[ZONE]["checked"])
+        r=move(2000,8)
+        self.assertIsNone(b.confirmable(r))
+        self.assertFalse(b.manual_prompt(r))
+
+    def test_manual_far_confirmation_and_missing_fixes(self):
+        b=self.b
+        b.select_layers(["b"])
+        spot=b.spots(ZONE)[0]
+        pos=(spot.x+350*REGIONS[ZONE].units,spot.y)
+        first=reading(pos,1)
+        b.ingest(first)
+        self.assertIsNone(b.confirm_manual(first))
+        r=reading(pos,1.12)
+        b.ingest(r)
+        self.assertIn("完成請按 O",b.manual_prompt(r))
+        self.assertEqual(b.confirmable(r),spot)
+        b.ingest(replace(r,mode="mini_lost",stamp=1.24,player=None))
+        self.assertIsNone(b.confirm_manual(r))
+        self.assertEqual(b.locked,spot)
+        for t in (2.,2.12):
+            r=reading(pos,t,"map")
+            b.ingest(r)
+        self.assertEqual(b.confirm_manual(r),spot)
+        self.assertEqual(b.count(ZONE),(1,1))
+        b.reset(ZONE)
+        self.assertIsNone(b.confirm_manual(r))
+
+    def test_hud_mode_is_independent_of_lock_and_progress_rows(self):
+        b=self.b
+        for width in (1280,1920,3840):
+            for mode in ("daily","egg_daily","all","stars"):
+                for auto in (False,True):
+                    if auto:
+                        b.set("mode",mode)
+                    else:
+                        b.select_layers(["b"])
+                    for tally in (True,False):
+                        b.set("tally",tally)
+                        for view in ("mini","map"):
+                            r=reading(self.loc,mode=view,width=width)
+                            plan=layout(r,b,"刷新確認")
+                            self.assertEqual(plan.mark_mode,("沿途自動塗色" if mode=="stars" else "經過自動打勾") if auto else "完成後手動確認")
+                            self.assertEqual(plan.toast,"刷新確認")
+                            if view=="mini":
+                                self.assertEqual(bool(plan.stats_height),tally)
+                                top=82.5+plan.corner_shift+(15.5-plan.card_height)*plan.corner_scale
+                                self.assertGreaterEqual(top,7.99)
+                                self.assertLess(82.5+plan.corner_shift+114.5*plan.corner_scale,260)
+
+    def test_unvisited_chest_never_hides_under_player_on_mini(self):
+        b=self.b
+        for daily in (True,False):
+            if daily:
+                b.set("mode","daily")
+            else:
+                b.select_layers(["b"])
+            b.set("hide",False)
+            chest=b.spots(ZONE)[0]
+            for width in (1280,1920,3840):
+                for icons in (65,100,150):
+                    b.set("icons",icons)
+                    for offset in (32.,12.,5.,1.,0.,-1.,-6.,-18.):
+                        pos=chest.x+offset/0.35,chest.y
+                        # Render the first fix, before automatic daily visits.
+                        r=reading(pos,1.,width=width)
+                        b.ingest(r)
+                        plan=layout(r,b)
+                        pin,=plan.pins
+                        self.assertEqual(pin.key,chest.key)
+                        self.assertEqual(plan.focus,chest.key)
+                        self.assertEqual(plan.guide.metres,round(REGIONS[ZONE].metres(chest.xy,pos)))
+                        self.assertGreaterEqual(((pin.x-145)**2+(pin.y-123)**2)**.5,
+                                                13+12*icons/100-.1)
+                        if abs(offset)<19:
+                            self.assertEqual(pin.anchor,(145-offset,123.))
+                        if abs(offset)>=2:
+                            self.assertLess((pin.x-145)*offset,0)
+                        self.assertNotIn(chest.key,b.zones[ZONE]["checked"])
+            big=layout(reading(chest.xy,mode="map"),b)
+            self.assertIsNone(big.pins[0].anchor)
+            self.assertEqual((big.pins[0].x,big.pins[0].y),(960,540))
+            b.set("hide",True)
+            b.toggle(ZONE,chest.key)
+            self.assertFalse(layout(reading(chest.xy),b).pins)
+
+    def test_automatic_points_still_sweep_stars_and_pause_stops_both(self):
+        for n,region in REGIONS.items():
+            b=Book(index=self.index)
+            b.set("mode","both")
+            egg=region.base[0]
+            for t in (1,1.13):
+                r=reading(egg.xy,t,zone=n)
+                b.ingest(r)
+            self.assertIn(egg.key,b.zones[n]["checked"])
+            self.assertTrue(b.patrol[n].saved)
+            self.assertEqual(b.count(n)[0],1)
+            self.assertIsNone(b.confirmable(r))
+            b.set_running(False)
+            self.assertIsNone(layout(r,b))
+            self.assertIsNone(b.confirm_manual(r))
+            revision=b.patrol[n].revision
+            for t in (2,2.13):
+                b.ingest(reading(region.base[-1].xy,t,zone=n))
+            self.assertEqual(b.patrol[n].revision,revision)
+            b.set_running(True)
+            r=reading(egg.xy,3,zone=n)
+            b.ingest(r)
+            self.assertIsNone(b.confirm_manual(r))
+            r=reading(egg.xy,3.15,zone=n)
+            b.ingest(r)
+            self.assertIsNone(b.confirmable(r))
+            b.select_layers(["a"])
+            self.assertIsNone(b.confirm_manual(r))
+            self.assertIsNone(b.locked)
+            b.set("mode","stars")
+            for t in (4.,4.15):
+                r=reading(region.base[-1].xy,t,zone=n)
+                b.ingest(r)
+            self.assertIsNone(b.confirm_manual(r))
+            self.assertGreater(b.patrol[n].revision,revision)
+
+    def test_parameter_defaults_leave_modes_switches_and_visits_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            b=Book(Path(tmp),self.index)
+            b.select_layers(["a","c"])
+            b.set("colors",False)
+            b.set("overlay",False)
+            b.toggle(ZONE,"w:p")
+            values={"radius":39,"patrol_radius":65,"icons":94,"arrows":121,"near_limit":54}
+            for name,val in values.items():
+                b.set(name,val)
+            expected=dict(b.settings)
+            expected.update({k:DEFAULTS[k] for k in values})
+            b.restore_parameters()
+            after=Book(Path(tmp),self.index)
+            self.assertEqual(after.settings,expected)
+            self.assertEqual(after.zones,b.zones)
+            self.assertFalse(after.can_undo(ZONE))
+            self.assertEqual(after.count(ZONE),(1,2))
 
     def test_daily_and_egg_share_route_then_patrol(self):
         b=self.b
@@ -315,21 +492,21 @@ class ExploreTests(unittest.TestCase):
 
     def test_visit_advance_undo_and_leave_radius(self):
         b = self.b
-        b.select_layers(["a","b"])
+        b.select_layers(["c","d"])
         first = reading(self.loc)
-        self.assertEqual(b.target(first).label,"火屬性解謎")
+        self.assertEqual(b.target(first).label,"香草")
         self.assertFalse(b.ingest(first))
-        self.assertEqual(b.ingest(replace(first,stamp=1.12)),["w:p"])
-        self.assertEqual(b.target(first).key,"w:box")
+        self.assertEqual(b.ingest(replace(first,stamp=1.12)),["w:leaf"])
+        self.assertEqual(b.target(first).key,"w:kb_1_750_0")
         self.assertTrue(b.undo(ZONE))
-        self.assertEqual(b.target(first).key,"w:p")
+        self.assertEqual(b.target(first).key,"w:leaf")
         self.assertEqual(b.count(ZONE),(0,2))
         # Stay over an undone point, then fly away and return.
         for i,d in enumerate([0,0,12,23,26,18]):
             pos = (2048+d*REGIONS[ZONE].units,2048)
             self.assertFalse(b.ingest(reading(pos,1.24+.15*i)))
-        self.assertEqual(b.ingest(reading(self.loc,2.15)),["w:p"])
-        self.assertEqual(b.count("west"),(0,1))
+        self.assertEqual(b.ingest(reading(self.loc,2.15)),["w:leaf"])
+        self.assertEqual(b.count("west"),(0,0))
         self.assertEqual(b.count("east"),(1,2))
 
     def test_stationary_refresh_revisits_only_kibo_and_boss(self):
@@ -342,20 +519,21 @@ class ExploreTests(unittest.TestCase):
                 b.select_layers(list(kinds))
                 b.ingest(reading(self.loc,1.,mode))
                 b.ingest(reading(self.loc,1.15,mode))
-                self.assertEqual(b.count(ZONE),(5,5))
+                self.assertCountEqual(b.zones[ZONE]["checked"],["w:c","w:d","w:boss_1"])
+                self.assertTrue(b.confirm_manual(b.previous))
                 b.reset(ZONE)
-                self.assertEqual(b.count(ZONE),(0,5))
+                self.assertEqual(b.count(ZONE),(1,5))
                 self.assertFalse(b.ingest(reading(self.loc,1.30,mode)))
                 self.assertCountEqual(b.ingest(reading(self.loc,1.45,mode)),["w:d","w:boss_1"])
                 self.assertFalse(b.ingest(reading(self.loc,1.60,mode)))
-                self.assertEqual(b.count(ZONE),(2,5))
+                self.assertEqual(b.count(ZONE),(3,5))
                 self.assertEqual(b.count("west"),(0,5))
                 self.assertTrue(b.undo(ZONE))
                 self.assertFalse(b.ingest(reading(self.loc,1.75,mode)))
                 self.assertFalse(b.ingest(reading(self.loc,1.90,mode)))
-                self.assertEqual(b.count(ZONE),(0,5))
+                self.assertEqual(b.count(ZONE),(1,5))
                 self.assertTrue(b.undo(ZONE))
-                self.assertEqual(b.count(ZONE),(5,5))
+                self.assertEqual(b.count(ZONE),(4,5))
 
     def test_monster_reset_uses_fresh_location_and_respects_pause(self):
         b = self.b
@@ -363,11 +541,11 @@ class ExploreTests(unittest.TestCase):
         spot = b.spots(ZONE)[0]
         b.ingest(reading(spot.xy))
         self.assertEqual(b.ingest(reading(spot.xy,1.15)),[spot.key])
-        b.set("auto",False)
+        b.set_running(False)
         b.reset(ZONE)
         for t in (1.30,1.45):
             self.assertFalse(b.ingest(reading(spot.xy,t)))
-        b.set("auto",True)
+        b.set_running(True)
         for t in (1.60,1.75):
             self.assertFalse(b.ingest(reading(self.loc,t)))
         self.assertEqual(b.count(ZONE),(0,1))
@@ -391,10 +569,10 @@ class ExploreTests(unittest.TestCase):
         b.toggle(ZONE,"w:box")
         b.select_layers(["a"])
         b.reset(ZONE)
-        self.assertEqual(set(b.zones[ZONE]["checked"]),{egg,"w:box"})
+        self.assertEqual(set(b.zones[ZONE]["checked"]),{egg,"w:box","w:p"})
         self.assertEqual(b.zones[ZONE]["round"],1)
         self.assertEqual(b.patrol[ZONE].saved,painted)
-        self.assertTrue(b.undo(ZONE))
+        self.assertFalse(b.undo(ZONE))
         self.assertEqual(b.count(ZONE),(1,1))
         b.set("mode","both")
         b.reset(ZONE)
@@ -411,7 +589,8 @@ class ExploreTests(unittest.TestCase):
             b = Book(root,self.index)
             b.select_layers(["a","c"])
             b.ingest(reading(self.loc))
-            self.assertEqual(set(b.ingest(reading(self.loc,1.12))),{"w:p","w:leaf"})
+            self.assertEqual(b.ingest(reading(self.loc,1.12)),["w:leaf"])
+            self.assertEqual(b.confirm_manual(b.previous).key,"w:p")
             b.select_layers(["c"])
             self.assertTrue(b.undo(ZONE))
             self.assertFalse(b.can_undo(ZONE))
@@ -419,8 +598,8 @@ class ExploreTests(unittest.TestCase):
             self.assertIn("w:leaf",b.hold[ZONE])
             self.assertEqual(b.zones[ZONE]["checked"],["w:p"])
             b.select_layers(["a"])
-            self.assertTrue(b.undo(ZONE))
-            self.assertEqual(b.count(ZONE),(0,1))
+            self.assertFalse(b.undo(ZONE))
+            self.assertEqual(b.count(ZONE),(1,1))
             self.assertFalse(b.can_undo(ZONE))
 
     def test_legacy_progress_and_missing_optional_index(self):
@@ -446,6 +625,104 @@ class ExploreTests(unittest.TestCase):
             b.undo(ZONE)
             self.assertEqual(b.count(ZONE),(0,52))
             self.assertIn("w:p",b.zones[ZONE]["checked"])
+
+    def test_pre_351_manual_and_auto_saves_keep_checks_but_drop_the_switch(self):
+        for old_auto in (False,True):
+            with self.subTest(old_auto=old_auto),tempfile.TemporaryDirectory() as tmp:
+                root=Path(tmp)
+                b=Book(root,self.index)
+                b.select_layers(["a","b","c"])
+                path=root/"progress.json"
+                data=json.loads(path.read_text("utf8"))
+                data["settings"]["auto"]=old_auto
+                data["zones"][ZONE]["checked"]=["w:box","w:leaf"]
+                data["history"][ZONE]=[dict(undo_scope="points",clear=["w:leaf","w:box"],restore=["w:p"])]
+                path.write_text(json.dumps(data),encoding="utf8")
+                b=Book(root,self.index)
+                self.assertNotIn("auto",b.settings)
+                self.assertEqual(b.count(ZONE),(2,3))
+                self.assertTrue(b.undo(ZONE))
+                self.assertEqual(b.zones[ZONE]["checked"],["w:box"])
+                self.assertFalse(b.undo(ZONE))
+                b.ingest(reading(self.loc))
+                r=reading(self.loc,1.14)
+                self.assertEqual(b.ingest(r),["w:leaf"])
+                self.assertEqual(b.confirm_manual(r).key,"w:p")
+                self.assertNotIn("auto",json.loads(path.read_text("utf8"))["settings"])
+                b.set("mode","daily")
+                p=self.index.daily(ZONE)[0]
+                b.ingest(reading(p.xy,2.))
+                self.assertEqual(b.ingest(reading(p.xy,2.14)),[p.key])
+                self.assertFalse(b.locked)
+
+    def test_same_position_all_exploration_kinds_only_farmable_ones_auto_mark(self):
+        kinds=("puzzle","chest","challenge","collect","tele","facility","gather","kibo","boss")
+        types={k:[k,k] for k in kinds}
+        rows=[[k,0,0,k] for k in kinds]
+        data=Catalog(dict(format=1,kinds=types,zones=dict.fromkeys(REGIONS,rows)))
+        b=Book(index=data)
+        b.select_layers(list(kinds))
+        first=reading(self.loc)
+        b.ingest(first)
+        r=replace(first,stamp=1.14)
+        self.assertCountEqual(b.ingest(r),["w:gather","w:kibo","w:boss"])
+        for i in range(6):
+            r=replace(first,stamp=1.28+i*.14)
+            self.assertFalse(b.ingest(r))
+            self.assertEqual(b.count(ZONE),(3+i,9))
+            self.assertEqual(layout(r,b).mark_mode,"完成後手動確認")
+            target=b.confirmable(r)
+            self.assertIn(target.layer,data.once)
+            self.assertEqual(b.confirm_manual(r),target)
+            self.assertIsNone(b.confirm_manual(r))
+            self.assertIsNone(b.toggle(ZONE,target.key))
+        self.assertEqual(b.count(ZONE),(9,9))
+        b.reset(ZONE)
+        self.assertEqual(b.count(ZONE),(6,9))
+        self.assertTrue(b.undo(ZONE))
+        self.assertEqual(b.count(ZONE),(9,9))
+        self.assertTrue(b.undo(ZONE))
+        self.assertEqual(b.count(ZONE),(6,9))
+        self.assertFalse(b.undo(ZONE))
+
+    def test_mixed_route_auto_flyby_keeps_locked_manual_stop_and_order(self):
+        b=self.b
+        b.select_layers(["a","b","c","d"])
+        idx=self.index.by_key[ZONE]
+        leaf,box,puzzle,creature=[idx[k] for k in ("w:leaf","w:box","w:p","w:kb_1_750_0")]
+        b.route=Route(ZONE,self.loc,(leaf,box,puzzle,creature),"estimate")
+        b.ingest(reading(self.loc))
+        r=reading(self.loc,1.12)
+        self.assertEqual(b.ingest(r),[leaf.key])
+        self.assertEqual(b.locked,box)
+        self.assertEqual(b.target(r).key,box.key)
+        self.assertNotIn(puzzle.key,b.zones[ZONE]["checked"])
+        b.ingest(reading(creature.xy,2.))
+        r=reading(creature.xy,2.13)
+        self.assertEqual(b.ingest(r),[creature.key])
+        self.assertEqual(b.confirmable(r),box)
+        self.assertEqual(b.confirm_manual(r),box)
+        self.assertNotIn(puzzle.key,b.zones[ZONE]["checked"])
+
+    def test_one_time_reset_is_scoped_to_dialog_snapshot(self):
+        rows=[["a",0,0,"one"],["a",1,1,"two"],["b",2,2,"box"]]
+        data=Catalog(dict(format=1,kinds=TYPES,zones=dict.fromkeys(REGIONS,rows)))
+        with tempfile.TemporaryDirectory() as tmp:
+            b=Book(Path(tmp),data)
+            b.select_layers(["a","b"])
+            for n in REGIONS:
+                self.assertTrue(b.toggle(n,"w:one"))
+                self.assertTrue(b.toggle(n,"w:box"))
+            snapshot=b.locked_in_layer(ZONE,"a")
+            self.assertTrue(b.toggle(ZONE,"w:two"))
+            self.assertFalse(b.reset_layer(ZONE,"b",snapshot))
+            self.assertTrue(b.reset_layer(ZONE,"a",snapshot|{"w:box"}))
+            self.assertFalse(b.undo(ZONE))
+            saved=Book(Path(tmp),data)
+            self.assertEqual(saved.locked_in_layer(ZONE,"a"),{"w:two"})
+            self.assertEqual(saved.locked_in_layer("west","a"),{"w:one"})
+            self.assertEqual(saved.locked_in_layer(ZONE,"b"),{"w:box"})
+            self.assertFalse(saved.reset_layer(ZONE,"a",snapshot))
 
     def test_hud_and_map_are_exploration_only(self):
         b = self.b

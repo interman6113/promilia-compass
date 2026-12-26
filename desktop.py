@@ -18,6 +18,11 @@ user = ct.WinDLL("user32", use_last_error=True)
 dwm = ct.WinDLL("dwmapi", use_last_error=True)
 kernel = ct.WinDLL("kernel32", use_last_error=True)
 user.GetForegroundWindow.restype = wt.HWND
+user.SetForegroundWindow.argtypes = [wt.HWND]
+user.RegisterHotKey.argtypes = [wt.HWND, ct.c_int, wt.UINT, wt.UINT]
+user.UnregisterHotKey.argtypes = [wt.HWND, ct.c_int]
+user.GetAsyncKeyState.argtypes = [ct.c_int]
+user.GetAsyncKeyState.restype = wt.SHORT
 user.FindWindowW.restype = wt.HWND
 user.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
 user.GetWindowLongW.restype = ct.c_long
@@ -25,7 +30,6 @@ user.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ct.c_int, ct.c_int, ct.c_int, ct
 user.GetWindowRect.argtypes = [wt.HWND, ct.POINTER(wt.RECT)]
 user.GetClientRect.argtypes = [wt.HWND, ct.POINTER(wt.RECT)]
 user.ClientToScreen.argtypes = [wt.HWND, ct.POINTER(wt.POINT)]
-user.GetCursorPos.argtypes = [ct.POINTER(wt.POINT)]
 user.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ct.c_int]
 kernel.CreateMutexW.restype = wt.HANDLE
 kernel.CreateMutexW.argtypes = [ct.c_void_p, wt.BOOL, wt.LPCWSTR]
@@ -77,17 +81,6 @@ def crop_client(hwnd, frame):
     return None
 
 
-def cursor_on_map(reading):
-    origin = client(reading.hwnd)
-    if not origin:
-        return None
-    left,top,cw,ch = origin
-    pt = wt.POINT()
-    if not user.GetCursorPos(ct.byref(pt)) or not (left<=pt.x<left+cw and top<=pt.y<top+ch):
-        return None
-    return ((pt.x-left)*reading.size[0]/cw, (pt.y-top)*reading.size[1]/ch)
-
-
 def is_visible_game(hwnd):
     return bool(hwnd and user.IsWindowVisible(hwnd) and not user.IsIconic(hwnd))
 
@@ -113,6 +106,8 @@ class GameFeed(threading.Thread):
         self.publish = publish
         self.interval = interval
         self.quit_event = threading.Event()
+        self.paused = threading.Event()
+        self.pairs = True
         self.locator = None
         self.last_stamp = 0.
         self.last_read = 0.
@@ -122,6 +117,12 @@ class GameFeed(threading.Thread):
 
     def stop(self):
         self.quit_event.set()
+
+    def set_running(self, running):
+        if running:
+            self.paused.clear()
+        else:
+            self.paused.set()
 
     def emit_status(self, mode, text=""):
         if self.last_status != (mode,text):
@@ -139,6 +140,10 @@ class GameFeed(threading.Thread):
             return
         self.ready.set()
         while not self.quit_event.is_set():
+            if self.paused.is_set():
+                self.last_status = None
+                self.quit_event.wait(.1)
+                continue
             self.hwnd = game_window()
             if not self.hwnd:
                 self.emit_status("waiting")
@@ -171,7 +176,8 @@ class GameFeed(threading.Thread):
         def on_frame_arrived(frame, capture_control):
             now = time.monotonic()
             self.last_stamp = now
-            if self.quit_event.is_set() or ended.is_set():
+            if self.quit_event.is_set() or self.paused.is_set() or ended.is_set():
+                ended.set()
                 capture_control.stop()
                 return
             if now - self.last_read < self.interval*.00070:
@@ -186,8 +192,9 @@ class GameFeed(threading.Thread):
                 if view is None:
                     self.emit_status("other")
                     return
-                result = self.locator.read(view, now)
-                if not self.quit_event.is_set() and not ended.is_set():
+                result = self.locator.read(view, now, pairs=self.pairs,
+                                           scan_icons=user.GetForegroundWindow()==hwnd)
+                if not self.quit_event.is_set() and not self.paused.is_set() and not ended.is_set():
                     self.last_status = None
                     self.publish(replace(result, hwnd=hwnd))
             except Exception:
@@ -203,7 +210,7 @@ class GameFeed(threading.Thread):
         worker = cap.start_free_threaded()
         try:
             while not self.quit_event.wait(.24):
-                if (ended.is_set() or worker.is_finished() or not is_visible_game(hwnd)
+                if (self.paused.is_set() or ended.is_set() or worker.is_finished() or not is_visible_game(hwnd)
                         or game_window() != hwnd):
                     break
                 if time.monotonic()-self.last_stamp > 5:
