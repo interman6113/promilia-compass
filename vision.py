@@ -13,6 +13,7 @@ from features import detail, heading_stamp, light, map_contrast, marker_planes, 
 from heading import camera_yaw
 from hudscale import Labels
 from linkup import PairReader
+from feeding import create_reader
 from layers import catalog
 from map_icons import MiniIcons
 
@@ -297,6 +298,7 @@ class Locator:
         self.mini = SmallMap(db)
         self.labels = Labels()
         self.pair_reader = PairReader()
+        self.feeding_reader = create_reader()
         self.icons = MiniIcons(catalog())
         self.hud_scale = None
         self.last_size = None
@@ -339,11 +341,17 @@ class Locator:
                 return None
         return light(window), (float(cx)-.5,float(cy)-.5)
 
-    def read(self, frame, stamp=None, *, pairs=True, scan_icons=True):
+    def read(self, frame, stamp=None, *, pairs=True, scan_icons=True, feeding=True):
         stamp = time.monotonic() if stamp is None else stamp
         h,w = frame.shape[:2]
         if min(h,w) < 320:
             return Reading("other", stamp)
+        if feeding and self.feeding_reader is not None:
+            current = self.feeding_reader.read(frame)
+            if current is not None:
+                self.large.clear()
+                self.pair_reader.clear()
+                return Reading("feeding",stamp,size=(w,h),hud=min(w/3840,h/2160),feeding=current)
         if pairs:
             board = self.pair_reader.read(frame,stamp)
             if board is not None:

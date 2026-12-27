@@ -9,9 +9,10 @@ import math
 
 if TYPE_CHECKING:
     from linkup import Board
+    from guide_data import Feeding
 
 ASSETS = Path(__file__).resolve().parent / "assets"
-VERSION = "3.5.5"
+VERSION = "3.6.1"
 RAW = json.loads((ASSETS / "points.json").read_text("utf-8"))
 
 # Shared in-game symbol only. Keep each category, key and world position separate.
@@ -134,7 +135,7 @@ class IconObservation:
 
 @dataclass(frozen=True)
 class Reading:
-    mode: str  # map, mini, map_lost, mini_lost, pairs, other, waiting, hidden, error
+    mode: str  # map, mini, map_lost, mini_lost, pairs, feeding, other, waiting, hidden, error
     stamp: float
     pose: Pose | None = None
     player: tuple[float, float] | None = None
@@ -148,6 +149,7 @@ class Reading:
     board: Board | None = None
     # An omitted or uncertain key must never count as a missing face.
     icons: tuple[IconObservation, ...] = ()
+    feeding: Feeding | None = None
 
     @property
     def zone(self):

@@ -186,6 +186,21 @@ def self_test():
     p=QPainter(image)
     render(p,plan,1920,1080)
     p.end()
+    from guide_data import FILE, Feeding, guide
+    if FILE.is_file():
+        from guide_ui import GuideWindow
+        data=guide()
+        if not data or not loc.feeding_reader or not data.factors or "500602" not in data.pets:
+            return 16
+        guide_window=GuideWindow(data)
+        guide_window.observe(Feeding(data.pets["500602"]["n"]))
+        guide_window.choose("pets")
+        if not guide_window.pets.selected or guide_window.pets.face.pixmap().isNull():
+            return 17
+        guide_window.choose("factors")
+        if guide_window.factors.table.rowCount()!=len(data.factors):
+            return 18
+        guide_window.close()
     return 0
 
 

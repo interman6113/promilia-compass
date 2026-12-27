@@ -17,7 +17,7 @@ from patrol import Patrol, MIN_RADIUS, MAX_RADIUS
 
 DEFAULTS = dict(overlay=True, mini=True, guide=True, toast=True, hide=False, colors=True,
                 radius=16, icons=100, zone="east", front=True, arrows=155,
-                route_lines=True, edge=True, tally=True, near_limit=60, pairs=True,
+                route_lines=True, edge=True, tally=True, near_limit=60, pairs=True, feeding=True,
                 mode="both", patrol_radius=MAX_RADIUS, kibo_route=True,
                 update_check=True, layers=[], return_mode="both")
 # Keep the original three saved names. The fourth, "points", always excludes

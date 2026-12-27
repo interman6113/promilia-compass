@@ -29,3 +29,5 @@ Thumbs.db
 .idea/
 assets/local-layers.json
 assets/local-layers.tmp
+assets/local-guide.json
+assets/local-guide.tmp

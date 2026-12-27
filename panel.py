@@ -26,6 +26,8 @@ from patrol import MIN_RADIUS, MAX_RADIUS
 from desktop import (GameFeed, user, data_folder, is_visible_game,
                      game_window, dark_chrome)
 from overlay import Overlay, alignment_hint
+from guide_data import guide
+from guide_ui import FeedingUI, GuideWindow
 from route import Planner, Route
 from update_ui import UpdateUI
 
@@ -195,6 +197,8 @@ class Window(QMainWindow):
         self.resize(552,772)
         self.setMinimumSize(436,550)
         self.layer=Overlay(self.book)
+        self.feeding_ui=FeedingUI(self.book)
+        self.guide_browser=None
         self.stack=QStackedWidget()
         self.updates=UpdateUI(self)
         central=QWidget()
@@ -233,6 +237,7 @@ class Window(QMainWindow):
             self.channel.sample.connect(self.accept,Qt.QueuedConnection)
             self.feed=GameFeed(self.channel.sample.emit)
             self.feed.pairs=self.opt("pairs") and self.opt("overlay")
+            self.feed.feeding=self.opt("feeding") and self.opt("overlay")
             self.feed.start()
             self.updates.start()
 
@@ -366,6 +371,14 @@ class Window(QMainWindow):
         v.addWidget(self.hint)
         self.stack.addWidget(w)
 
+    def browse_guide(self):
+        if not self.guide_browser:
+            data=guide()
+            if not data:
+                return
+            self.guide_browser=GuideWindow(data,self)
+        self.guide_browser.browse()
+
     def build_prefs(self):
         w=QWidget()
         main=QVBoxLayout(w)
@@ -427,7 +440,14 @@ class Window(QMainWindow):
         switch("update_check","啟動時和每 6 小時自動檢查更新")
         v.addWidget(label("只向 GitHub 查詢正式版本與簽章。按「安裝更新並重開」才會下載程式，驗證後自動保留進度並重新啟動。","hint",True))
         v.addWidget(rule())
-        v.addWidget(label("特殊輔助","section"))
+        special=row(8)
+        special.addWidget(label("特殊輔助","section"))
+        special.addStretch()
+        v.addLayout(special)
+        if guide() is not None:
+            special.addWidget(btn("瀏覽圖鑑",self.browse_guide))
+            switch("feeding","奇波餵食　·　奇波與因子詳細")
+            v.addWidget(label("開啟遊戲內圖層後，進入「奇波餵食 → 果實」即可查閱圖鑑。因子清單並排顯示各品質效果，✓ 表示畫面中辨識到的項目。","hint",True))
         switch("pairs","奇波好夥伴　·　連連看參考線")
         v.addWidget(label("進入棋盤時自動顯示最多三組連線，點選相同編號的兩張牌即可。消除後會重新計算。請開啟「顯示遊戲內圖層」。","hint",True))
         v.addWidget(rule())
@@ -686,8 +706,11 @@ class Window(QMainWindow):
             self.arm_until=0.
             self.mode_since=time.monotonic()
             self.canvas.set_layers()
-        if k in ("pairs","overlay") and self.feed:
+        if k in ("pairs","feeding","overlay") and self.feed:
             self.feed.pairs=self.opt("pairs") and self.opt("overlay")
+            self.feed.feeding=self.opt("feeding") and self.opt("overlay")
+        if k in ("feeding","overlay") and not v:
+            self.feeding_ui.dismiss()
         if k=="update_check":
             if v and self.live:
                 self.updates.auto_check()
@@ -723,6 +746,7 @@ class Window(QMainWindow):
         self.canvas.view=None
         self.clear_confirm()
         self.layer.clear_target()
+        self.feeding_ui.dismiss()
         if self.feed:
             self.feed.set_running(enabled)
         self.refresh_view()
@@ -953,7 +977,7 @@ class Window(QMainWindow):
     def update_status(self):
         now=time.monotonic()
         r=self.current
-        if r and (r.pose or r.board) and min(r.size)>0:
+        if r and (r.pose or r.board or r.feeding) and min(r.size)>0:
             width,height=r.size
             relative=r.hud/min(width/3840.,height/2160.)
             info=f"{width} × {height}　·　介面約 {relative:.0%}"
@@ -969,7 +993,7 @@ class Window(QMainWindow):
                 "waiting":("等待遊戲啟動",MUTED), "hidden":("遊戲已最小化",MUTED),
                 "other":("等待地圖畫面",MUTED), "error":("擷取暫停",MUTED),
                 "map_lost":("大地圖定位中",MUTED), "mini_lost":("小地圖定位中",MUTED),
-                "pairs":("奇波好夥伴",ACCENT),
+                "pairs":("奇波好夥伴",ACCENT), "feeding":("奇波餵食",ACCENT),
                 "map":("大地圖已對齊",ACCENT), "mini":("小地圖已定位",ACCENT)
             }.get(r.mode,("正在連線",MUTED))
         if not self.book.running:
@@ -985,6 +1009,9 @@ class Window(QMainWindow):
             hint="按 Ctrl + F6 繼續導航"
         elif r and r.message:
             hint=r.message
+        elif r and r.feeding:
+            pet=r.feeding.variant+r.feeding.name if r.feeding.name else "可手動搜尋奇波"
+            hint=f"{pet}　·　辨識到 {len(r.feeding.slots)} 個因子"
         elif r and r.board:
             hint=r.board.status if self.opt("pairs") and self.opt("overlay") else "連連看提示已關閉"
         elif (not self.book.last_player or (r and r.mode in ("map_lost","mini_lost"))) and (tip:=alignment_hint(r)):
@@ -1024,7 +1051,7 @@ class Window(QMainWindow):
     def accept(self,r):
         if self.closing or self.restarting or not self.book.running:
             return
-        if self.live and (r.pose or r.board) and (r.stamp < self.mode_since or time.monotonic()-r.stamp > .76):
+        if self.live and (r.pose or r.board or r.feeding) and (r.stamp < self.mode_since or time.monotonic()-r.stamp > .76):
             return
         if self.live and r.icons and (not r.hwnd or user.GetForegroundWindow()!=r.hwnd
                                      or game_window()!=r.hwnd or time.monotonic()-r.stamp>.45):
@@ -1039,8 +1066,8 @@ class Window(QMainWindow):
         old=trail.revision if trail else None
         ids=self.book.ingest(r)
         painted=trail and old!=trail.revision
-        if r.board:
-            # Never turn puzzle frames into a segment between two map positions.
+        if r.board or r.feeding:
+            # Never turn menu or puzzle frames into a segment between two map positions.
             self.arm_until=0.
         elif ids:
             self.refresh_view()
@@ -1073,6 +1100,7 @@ class Window(QMainWindow):
         if self.live:
             self.sync_confirm_key()
             self.layer.accept(r)
+            self.feeding_ui.tick(r)
         self.update_status()
 
     def heartbeat(self):
@@ -1085,6 +1113,7 @@ class Window(QMainWindow):
             return
         self.bind_panel_key()
         r=self.current
+        self.feeding_ui.tick(r)
         if r and r.mode not in ("waiting","hidden","error") and time.monotonic()-r.stamp>1.35:
             self.accept(Reading("other",time.monotonic(),message="等待遊戲更新畫面"))
         game=game_window()
@@ -1280,6 +1309,9 @@ class Window(QMainWindow):
             self.feed.stop()
         self.planner.stop()
         self.layer.dismiss()
+        self.feeding_ui.close()
+        if self.guide_browser:
+            self.guide_browser.close()
         self.layer.close()
         if self.feed and self.feed.is_alive():
             self.feed.join(2.0)

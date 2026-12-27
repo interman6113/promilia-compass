@@ -108,6 +108,7 @@ class GameFeed(threading.Thread):
         self.quit_event = threading.Event()
         self.paused = threading.Event()
         self.pairs = True
+        self.feeding = True
         self.locator = None
         self.last_stamp = 0.
         self.last_read = 0.
@@ -192,7 +193,7 @@ class GameFeed(threading.Thread):
                 if view is None:
                     self.emit_status("other")
                     return
-                result = self.locator.read(view, now, pairs=self.pairs,
+                result = self.locator.read(view, now, pairs=self.pairs, feeding=self.feeding,
                                            scan_icons=user.GetForegroundWindow()==hwnd)
                 if not self.quit_event.is_set() and not self.paused.is_set() and not ended.is_set():
                     self.last_status = None
